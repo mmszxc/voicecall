@@ -26,40 +26,139 @@ from astrbot.core.platform.platform_metadata import PlatformMetadata
 from astrbot.core.message.components import Plain
 from .h_bridge import FRAME_BYTES, VoiceCallBridge, stt_from_pcm, tts_to_pcm24, voicecall_tts_provider_id
 from .server.session.text_splitter import SentenceSplitter
+from .server.tls_selfsigned import resolve_tls
+from .server.paths import resolve_cert_pair, resolve_switch
 
 PLUGIN_DIR = Path(__file__).resolve().parent
 VOICECALL_UMO = "voicecall:FriendMessage:voicecall-test"
-HTTPS_CERT = Path("/root/voicecall/certs/fullchain.crt")
-HTTPS_KEY = Path("/root/voicecall/certs/cert.key")
 HTTPS_PORT = 443
 VC_STREAMING = True  # Set False to revert voicecall-only LLM streaming.
 VC_HISTORY_TRIM_ENABLED = True  # Default if the optional switch file is absent.
-_VC_HISTORY_TRIM_SWITCH_FILE = Path("/root/voicecall/history_trim_enabled")
 VOICECALL_HISTORY_LIMIT = 8  # Default user-turn count; never cut inside a tool exchange.
-_VC_HISTORY_LIMIT_FILE = Path("/root/voicecall/history_trim_limit")
 _VC_PREVIOUS_WAIT_SECONDS = 8.0
 _VC_ABANDON_SECONDS = 12.0
 _VC_FIRST_TEXT_SECONDS = 30.0
 _VC_GENERATION_SECONDS = 90.0
 _VC_ERROR_REPLY = "抱歉，我这边出了点问题，请再说一次。"
-_VC_ERROR_START = "error occurred during ai execution."
+# One declarative table supplies both detection and pending-stream prefixes.
+# Anchors are complete diagnostic heads (no arbitrary "error" word match).
+_VC_ERROR_START = "Error occurred during AI execution."
 _VC_ERROR_PATTERN = re.compile(
     r"^Error occurred during AI execution\.\s*Error Type\s*:\s*"
-    r"([A-Za-z][A-Za-z0-9_.]{0,79})\s*Error Message\s*:", re.IGNORECASE,
+    r"([A-Za-z][A-Za-z0-9_.]{0,79})\s*Error Message\s*:", re.I,
+)
+_VC_EXCEPTION_NAMES = (
+    "InternalServerError", "AuthenticationError", "PermissionDeniedError", "RateLimitError",
+    "APIError", "APIStatusError", "APIConnectionError", "APITimeoutError", "TimeoutError",
+    "ConnectionError", "ConnectError", "ReadTimeout", "ConnectTimeout", "NetworkError",
+    "ServiceUnavailableError", "HTTPError",
+)
+_VC_HTTP_CODES = ("401", "403", "408", "429", "500", "502", "503", "504")
+_VC_ERROR_ANCHORS = (
+    _VC_ERROR_START,
+    "LLM response error:", "LLM 响应错误:", "LLM 响应错误：",
+    *(f"{origin} {action} {outcome}:" for origin in ("LLM", "API", "upstream")
+      for action in ("response", "request") for outcome in ("failed", "error")),
+    *(f"{prefix}{name}{ending}" for prefix in ("", "openai.", "httpx.", "aiohttp.")
+      for name in _VC_EXCEPTION_NAMES for ending in (":", " 401 -", " 403 -", " 429 -", " 503 -")),
+    *(f"Error code: {code} {separator} {detail}" for code in _VC_HTTP_CODES
+      for separator in ("-", ":")
+      for detail in ("{", "[", "No available", "Unauthorized", "Forbidden",
+                     "Internal Server", "Service Unavailable", "Gateway Timeout")),
+    *(f"{origin} {action}{failure}{ending}" for origin in ("LLM", "API", "upstream")
+      for action in ("", "request ")
+      for failure in ("timed out", "timeout", "connection failed", "connection error", "network error")
+      for ending in (":", ".")),
+)
+# Only compare at the beginning of the response; no second, divergent prefix list.
+_VC_ERROR_ANCHORS_FOLDED = tuple(anchor.casefold() for anchor in _VC_ERROR_ANCHORS)
+_VC_ERROR_PENDING_MAX = 256  # Includes variable old-wrapper fields and partial JSON.
+_VC_DIAGNOSTIC_PATTERNS = (
+    (re.compile(r"^LLM response error\s*:", re.I), "LLMResponseError"),
+    (re.compile(r"^LLM\s*响应错误\s*[:：]", re.I), "LLMResponseError"),
+    (re.compile(r"^(?:LLM|API|upstream)\s+(?:response|request)\s+(?:failed|error)\s*:", re.I), "UpstreamResponseError"),
+    (re.compile(r"^(?:openai\.|httpx\.|aiohttp\.)?(?:" + "|".join(_VC_EXCEPTION_NAMES) +
+                r")\s*(?::|(?:401|403|429|503)\s*[-:])", re.I), "UpstreamException"),
+    (re.compile(r"^Error code\s*:\s*(?:" + "|".join(_VC_HTTP_CODES) +
+                r")\s*[-:]\s*(?:\{|\[|No available|Unauthorized|Forbidden|Internal Server|Service Unavailable|Gateway Timeout)", re.I), "UpstreamHTTPError"),
+    (re.compile(r"^(?:LLM|API|upstream)\s+(?:request\s+)?(?:timed out|timeout|connection (?:failed|error)|network error)\s*[:.]", re.I), "UpstreamTransportError"),
 )
 
 
+def _voice_json_error_type(text: str) -> str | None:
+    try:
+        value = json.loads(text)
+    except (ValueError, TypeError):
+        return None
+    if isinstance(value, dict) and any(
+        key in value and value[key] is not None and value[key] is not False and value[key] != ""
+        for key in ("error", "detail")
+    ):
+        return "UpstreamErrorObject"
+    return None
+
+
+def _voice_json_object_incomplete(text: str) -> bool:
+    # Do not accept an inner object's closing brace as the top-level end.
+    depth = 0
+    quoted = False
+    escaped = False
+    for char in text:
+        if escaped:
+            escaped = False
+        elif char == "\\" and quoted:
+            escaped = True
+        elif char == '"':
+            quoted = not quoted
+        elif not quoted:
+            if char == "{":
+                depth += 1
+            elif char == "}":
+                depth -= 1
+                if depth <= 0:
+                    return False
+    return depth > 0 or quoted
+
+
 def _voice_error_prefix_pending(text: str) -> bool:
-    candidate = text.lstrip().lower()
-    return bool(candidate) and (_VC_ERROR_START.startswith(candidate) or
-                                candidate.startswith(_VC_ERROR_START) and
-                                not _VC_ERROR_PATTERN.match(candidate) and
-                                len(candidate) < 180)
+    candidate = text.strip().casefold()
+    if not candidate or len(candidate) >= _VC_ERROR_PENDING_MAX:
+        return False
+    # A JSON object must be complete and parseable before it is classified.
+    if candidate.startswith("{"):
+        return _voice_json_error_type(candidate) is None and _voice_json_object_incomplete(candidate)
+    if any(anchor.startswith(candidate) for anchor in _VC_ERROR_ANCHORS_FOLDED):
+        return True
+    # The legacy wrapper has unbounded variable Error Type text between its
+    # opening anchor and Error Message. Only hold this particular incomplete head.
+    if candidate.startswith(_VC_ERROR_START.casefold()) and not _VC_ERROR_PATTERN.match(text.strip()):
+        remainder = candidate[len(_VC_ERROR_START):].strip()
+        if not remainder:
+            return True
+        if "error type:".startswith(remainder):
+            return True
+        if remainder.startswith("error type:"):
+            tail = remainder[len("error type:"):].strip()
+            if not tail or re.fullmatch(r"[\w.]+", tail):
+                return True
+            for index in range(len(tail) + 1):
+                if re.fullmatch(r"[\w.]+", tail[:index]) and "error message:".startswith(tail[index:].strip()):
+                    return True
+        return False
+    return False
 
 
 def _voice_error_type(text: str) -> str | None:
-    match = _VC_ERROR_PATTERN.match(text.lstrip())
-    return match.group(1) if match else None
+    candidate = text.strip()
+    if candidate.startswith("{"):
+        return _voice_json_error_type(candidate)
+    match = _VC_ERROR_PATTERN.match(candidate)
+    if match:
+        return match.group(1)
+    for pattern, label in _VC_DIAGNOSTIC_PATTERNS:
+        if pattern.match(candidate):
+            return label
+    return None
 
 
 def _voice_plain_text(chain) -> str:
@@ -75,7 +174,7 @@ def _voice_plain_text(chain) -> str:
 def _voice_history_trim_enabled() -> bool:
     """Read an optional private per-turn switch; absence retains the default."""
     try:
-        value = _VC_HISTORY_TRIM_SWITCH_FILE.read_text(encoding="ascii").strip().lower()
+        value = resolve_switch("history_trim_enabled").read_text(encoding="ascii").strip().lower()
     except FileNotFoundError:
         return VC_HISTORY_TRIM_ENABLED
     except (OSError, UnicodeError):
@@ -92,7 +191,7 @@ def _voice_history_trim_enabled() -> bool:
 def _voice_history_limit() -> int | None:
     """Bound a private per-turn limit; invalid/unreadable overrides fail closed."""
     try:
-        raw = _VC_HISTORY_LIMIT_FILE.read_text(encoding="ascii").strip()
+        raw = resolve_switch("history_trim_limit").read_text(encoding="ascii").strip()
     except FileNotFoundError:
         return VOICECALL_HISTORY_LIMIT
     except (OSError, UnicodeError):
@@ -194,6 +293,7 @@ class VoiceCallEvent(AstrMessageEvent):
         self.reap_task: asyncio.Task | None = None
         self._error_buffer = ""
         self._error_spoken = False
+        self._error_prefix_done = False
         self.discard_output = False
         self._consumer_closed = False
         self.pending_sends = 0
@@ -239,6 +339,9 @@ class VoiceCallEvent(AstrMessageEvent):
             return
         if self._error_spoken:
             return
+        if self._error_prefix_done:
+            await self._queue_text(text)
+            return
         self._error_buffer += text
         error_type = _voice_error_type(self._error_buffer)
         if error_type:
@@ -250,6 +353,7 @@ class VoiceCallEvent(AstrMessageEvent):
         if not final and _voice_error_prefix_pending(self._error_buffer):
             return
         safe_text, self._error_buffer = self._error_buffer, ""
+        self._error_prefix_done = True
         await self._queue_text(safe_text)
 
     async def send(self, message):
@@ -304,9 +408,21 @@ class VoiceCallEvent(AstrMessageEvent):
                 await self._safe_stream_text(text)
             if VC_STREAMING and self.turn:
                 await self._safe_stream_text("", final=True)
-        except BaseException as exc:
+        except asyncio.CancelledError as exc:
             self.stream_error = exc
             raise
+        except Exception as exc:
+            self.stream_error = exc
+            logger.warning("VC_ERROR turn=%s error_type=%s", self.turn or "none",
+                           type(exc).__name__)
+            self._error_buffer = ""
+            if VC_STREAMING:
+                if not self._error_spoken:
+                    self._error_spoken = True
+                    await self._queue_text(_VC_ERROR_REPLY)
+            elif not self._error_spoken:
+                self._error_spoken = True
+                self.responses.append(_VC_ERROR_REPLY)
         finally:
             self.pending_sends -= 1
             try:
@@ -378,12 +494,17 @@ class VoiceCallPlugin(Star):
         await self.site.start()
         logger.info("VoiceCall prototype HTTP listening on 0.0.0.0:18080")
         try:
+            _https_cert, _https_key = resolve_cert_pair()
+            _data_dir = PLUGIN_DIR / "data" / "certs"
+            cert_path, key_path, _tls_src = resolve_tls(_https_cert, _https_key, _data_dir)
+            if cert_path is None:
+                raise ssl.SSLError("no usable certificate (real or self-signed)")
             tls = ssl.create_default_context(ssl.Purpose.CLIENT_AUTH)
-            tls.load_cert_chain(str(HTTPS_CERT), str(HTTPS_KEY))
+            tls.load_cert_chain(str(cert_path), str(key_path))
             self.https_site = web.TCPSite(self.runner, "0.0.0.0", HTTPS_PORT,
                                           ssl_context=tls)
             await self.https_site.start()
-            logger.info("VoiceCall HTTPS listening on 0.0.0.0:%d", HTTPS_PORT)
+            logger.info("VoiceCall HTTPS listening on 0.0.0.0:%d (tls=%s)", HTTPS_PORT, _tls_src)
         except (OSError, ssl.SSLError) as exc:
             logger.warning("VoiceCall HTTPS unavailable on port %d: %s", HTTPS_PORT, exc)
             self.https_site = None
@@ -467,13 +588,22 @@ class VoiceCallPlugin(Star):
                             logger.warning("VC_OVERLAP turn=%s timeout_notice_failed=1",
                                            turn or "none")
                         return
-                    if event.stream_error is not None:
-                        raise event.stream_error
+                    if event.stream_error is not None and not sent:
+                        streamed_chars += len(_VC_ERROR_REPLY)
+                        yield _VC_ERROR_REPLY
+                        sent = True
                     if not sent:
                         fallback = "".join(event.responses).strip()
                         if fallback:
-                            streamed_chars += len(fallback)
-                            yield fallback
+                            safe_fallback = (_VC_ERROR_REPLY if _voice_error_type(fallback)
+                                             else fallback)
+                            streamed_chars += len(safe_fallback)
+                            yield safe_fallback
+                        else:
+                            logger.warning("VC_ERROR turn=%s error_type=EmptyLLMResponse",
+                                           turn or "none")
+                            streamed_chars += len(_VC_ERROR_REPLY)
+                            yield _VC_ERROR_REPLY
                     # Generator exhaustion includes the agent's normal history save,
                     # but does not prove every later scheduler hook has finished.
                     completed = True

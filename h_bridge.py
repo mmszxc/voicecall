@@ -18,24 +18,26 @@ import wave
 from pathlib import Path
 from typing import Awaitable, Callable
 
-MODEL = Path('/root/voicecall/models/silero_vad_v4.onnx')
-PYLIBS = Path('/root/voicecall/pylibs')
+from astrbot.core.utils.astrbot_path import get_astrbot_temp_path
+from .server.paths import resolve_model, resolve_pylibs, resolve_switch
+
+PYLIBS = resolve_pylibs()
 MAX_SESSIONS = 2
 FRAME_BYTES = 1024
 SAMPLE_RATE = 16000
 _LOG = logging.getLogger(__name__)
-_TTS_TEMP_DIR = Path('/root/data/temp')
+_TTS_TEMP_DIR = Path(get_astrbot_temp_path()).resolve()
 _TTS_RETRY_DELAYS = (0.8, 1.6)
 _TTS_RETRY_DEADLINE = 12.0  # Extra retries only; provider's own timeouts are configured upstream.
 VC_TTS_PROVIDER_ID = 'mimo_tts'
 _VC_TTS_PROVIDER_IDS = frozenset(('mimo_tts', 'mimo_tts_clone'))
-_VC_TTS_PROVIDER_FILE = Path('/root/voicecall/tts_provider_id')
+MODEL = resolve_model()
 
 
 def voicecall_tts_provider_id() -> str:
     """Read the private, bounded override per synthesis; reject unsafe files/content."""
     try:
-        path = _VC_TTS_PROVIDER_FILE
+        path = resolve_switch("tts_provider_id")
         metadata = os.lstat(path)
         if (not stat.S_ISREG(metadata.st_mode) or metadata.st_uid != 0 or
                 metadata.st_mode & 0o177):
@@ -65,12 +67,22 @@ def voicecall_tts_provider_id() -> str:
 
 
 def prepare_private_dependencies() -> None:
-    """Allow private ONNX wheels; do not alter AstrBot's uv-tool environment."""
-    if not PYLIBS.is_dir():
-        raise RuntimeError('private ONNX dependencies are not installed')
-    p = str(PYLIBS)
-    if p not in sys.path:
-        sys.path.insert(0, p)
+    """Inject plugin-local ONNX wheels, or verify onnxruntime is importable."""
+    if PYLIBS.is_dir():
+        p = str(PYLIBS)
+        if p not in sys.path:
+            sys.path.insert(0, p)
+        return
+    try:
+        import importlib
+        if importlib.util.find_spec('onnxruntime') is None:
+            raise ImportError
+    except ImportError:
+        raise RuntimeError(
+            f'onnxruntime is not available: neither {PYLIBS} exists nor is '
+            f'onnxruntime importable. Copy the pylibs directory to {PYLIBS} '
+            f'or install onnxruntime (pip install onnxruntime).'
+        )
 
 
 def encode_pcm16_wav(pcm: bytes) -> bytes:
@@ -92,7 +104,7 @@ async def stt_from_pcm(provider, pcm: bytes) -> str:
     The provider receives a path, never raw PCM or a spoofed HTTP URL. Each
     recording is removed after get_text has returned (including errors).
     """
-    folder = Path('/root/voicecall/tmp')
+    folder = Path(tempfile.gettempdir())
     folder.mkdir(parents=True, exist_ok=True)
     path = None
     try:

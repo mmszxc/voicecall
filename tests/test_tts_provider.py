@@ -33,9 +33,11 @@ class SwitchTests(unittest.TestCase):
         self.folder = tempfile.TemporaryDirectory()
         self.addCleanup(self.folder.cleanup)
         self.path = Path(self.folder.name) / 'tts_provider_id'
+        _p = self.path
         self.env = {'VC_TTS_PROVIDER_ID': 'mimo_tts',
                     '_VC_TTS_PROVIDER_IDS': frozenset(('mimo_tts', 'mimo_tts_clone')),
-                    '_VC_TTS_PROVIDER_FILE': self.path, 'os': os, 'stat': stat}
+                    'resolve_switch': lambda name: _p,
+                    'os': os, 'stat': stat}
         self.resolve = source_function(BRIDGE, 'voicecall_tts_provider_id', self.env)
 
     def resolve_root(self):

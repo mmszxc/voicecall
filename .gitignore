@@ -7,7 +7,5 @@ __pycache__/
 *.log
 *.bak
 *.tmp
-*.key
-*.pem
-*.p12
-*.pfx
+data/
+pylibs/

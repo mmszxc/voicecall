@@ -1,6 +1,6 @@
 name: astrbot_plugin_voicecall
 display_name: 实时语音电话亭
 desc: 网页实时语音通话入口，共用 AstrBot 的人格、记忆和模型。
-version: 0.2.0
+version: 0.2.1
 author: voicecall
 repo: https://github.com/mmszxc/voicecall

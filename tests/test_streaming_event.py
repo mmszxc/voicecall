@@ -2,6 +2,7 @@
 import ast
 import asyncio
 import logging
+import json
 import re
 import unittest
 import uuid
@@ -57,23 +58,23 @@ class FakeEventBase:
 
 def load_event():
     nodes = []
-    names = {"_voice_error_type", "_voice_error_prefix_pending", "_voice_error_suffix_len", "_voice_plain_text"}
+    names = {"_voice_error_type", "_voice_error_prefix_pending", "_voice_json_error_type", "_voice_json_object_incomplete", "_voice_error_suffix_len", "_voice_plain_text"}
     for node in TREE.body:
+        if isinstance(node, (ast.Assign, ast.AnnAssign)) and any(isinstance(target, ast.Name) and target.id.startswith("_VC_") for target in (node.targets if isinstance(node, ast.Assign) else [node.target])):
+            nodes.append(node)
         if isinstance(node, ast.FunctionDef) and node.name in names:
             nodes.append(node)
         if isinstance(node, ast.ClassDef) and node.name == "VoiceCallEvent":
             node = ast.fix_missing_locations(ast.ClassDef(name=node.name, bases=[ast.Name(id="FakeEventBase", ctx=ast.Load())], keywords=[], body=node.body, decorator_list=[]))
             nodes.append(node)
     env = {
-        "asyncio": asyncio, "uuid": uuid, "re": re, "Plain": Plain, "SentenceSplitter": FakeSplitter,
+        "asyncio": asyncio, "uuid": uuid, "re": re, "json": json, "Plain": Plain, "SentenceSplitter": FakeSplitter,
         "FakeEventBase": FakeEventBase, "VC_STREAMING": True,
         "AstrBotMessage": SimpleNamespace, "MessageMember": SimpleNamespace,
         "MessageChain": lambda: SimpleNamespace(chain=[]),
         "MessageType": SimpleNamespace(FRIEND_MESSAGE="friend"), "VOICECALL_UMO": "voicecall:FriendMessage:voicecall-test",
         "PlatformMetadata": SimpleNamespace,
         "_VC_ERROR_REPLY": "抱歉，我这边出了点问题，请再说一次。",
-        "_VC_ERROR_START": "error occurred during ai execution.",
-        "_VC_ERROR_PATTERN": re.compile(r"^Error occurred during AI execution\.\s*Error Type\s*:\s*([A-Za-z][A-Za-z0-9_.]{0,79})\s*Error Message\s*:", re.I),
         "logger": logging.getLogger("voice-test"), "_timing": lambda *a, **k: None,
         "_turn_context": SimpleNamespace(get=lambda: None),
     }
@@ -139,9 +140,12 @@ class StreamingEventTests(unittest.IsolatedAsyncioTestCase):
         async def failing():
             yield chain("你好。")
             raise ValueError("not for speech")
-        with self.assertRaises(ValueError):
-            await event.send_streaming(failing())
+        await event.send_streaming(failing())
         self.assertIsInstance(event.stream_error, ValueError)
+        queued = []
+        while not event.text_queue.empty():
+            queued.append(event.text_queue.get_nowait())
+        self.assertEqual(queued, ["你好。", self.env["_VC_ERROR_REPLY"], None])
 
     async def test_error_chain_replaced_and_logged_without_message(self):
         async def stream():
@@ -151,6 +155,140 @@ class StreamingEventTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await self.drain(), [self.env["_VC_ERROR_REPLY"]])
         self.assertIn("error_type=ValueError", logs.output[0])
         self.assertNotIn("secret", logs.output[0])
+
+    async def test_new_error_log_and_voicecall_queue_do_not_contain_body(self):
+        secret = "No available channel secret-mark"
+        async def stream():
+            yield chain("LLM response error: InternalServerError 503 - " + secret)
+        with self.assertLogs("voice-test", "WARNING") as logs:
+            await self.event.send_streaming(stream())
+        self.assertEqual(await self.drain(), [self.env["_VC_ERROR_REPLY"]])
+        self.assertNotIn(secret, "".join(logs.output))
+        self.assertIn("error_type=LLMResponseError", "".join(logs.output))
+
+    async def test_diagnostic_rule_table_and_normal_explanations(self):
+        _, env = load_event()
+        classify = env["_voice_error_type"]
+        diagnostics = [
+            "Error occurred during AI execution. Error Type: ValueError Error Message: secret",
+            "LLM response error: InternalServerError 503 - No available channel",
+            "LLM 响应错误: InternalServerError 503 - No available channel",
+            "InternalServerError 503 - No available provider",
+            "AuthenticationError: Error code: 401 - bad token",
+            "PermissionDeniedError: Error code: 403 - denied",
+            "APITimeoutError: upstream timed out",
+            "APIConnectionError: network down",
+            "Error code: 503 - {'error': 'No available channel'}",
+            "Error code: 401 - Unauthorized",
+            "LLM request timeout: waiting",
+            '{"error": {"message": "Error code 503 No available channel"}}',
+        ]
+        for text in diagnostics:
+            with self.subTest(text=text):
+                self.assertIsNotNone(classify(text))
+        for text in ["错误码 503 是什么意思？", "Error code: 503 means the service may be unavailable.",
+                     "InternalServerError is a Python exception class.",
+                     "The phrase LLM response error: means a failed request.",
+                     "I received Error code: 503 - No available earlier, please explain."]:
+            with self.subTest(normal=text):
+                self.assertIsNone(classify(text))
+
+    async def test_split_new_diagnostic_headers_never_enter_queue(self):
+        diagnostics = [
+            "LLM response error: InternalServerError 503 - No available channel",
+            "LLM 响应错误: InternalServerError 503 - No available channel",
+            "AuthenticationError: Error code: 401 - bad token",
+            "APITimeoutError: upstream timed out",
+            "Error code: 503 - No available channel",
+            '{"error": {"message": "Error code 503 No available channel"}}',
+        ]
+        for text in diagnostics:
+            for index in range(1, len(text)):
+                with self.subTest(text=text[:24], index=index):
+                    Event, env = load_event()
+                    event = Event("ask", asyncio.Event(), "test")
+                    async def stream():
+                        yield chain(text[:index])
+                        yield chain(text[index:])
+                    await event.send_streaming(stream())
+                    chunks = []
+                    while not event.text_queue.empty():
+                        chunks.append(event.text_queue.get_nowait())
+                    self.assertEqual(chunks, [env["_VC_ERROR_REPLY"], None])
+                    self.assertNotIn("No available", "".join(part or "" for part in chunks))
+
+    async def test_all_rule_families_single_double_and_character_splits(self):
+        _, env = load_event()
+        cases = [
+            "Error occurred during AI execution. Error Type: ValueError Error Message: private",
+            "LLM response error: InternalServerError 503 - private",
+            "LLM 响应错误: InternalServerError 503 - private",
+            "LLM 响应错误：InternalServerError 503 - private",
+            "API response error: upstream unavailable",
+            "upstream request failed: upstream unavailable",
+            "APIError: upstream unavailable",
+            "InternalServerError 503 - upstream unavailable",
+            "AuthenticationError: Error code: 401 - private",
+            "PermissionDeniedError: Error code: 403 - private",
+            "APITimeoutError: upstream timed out",
+            "openai.APIConnectionError: network down",
+            "LLM timeout: waiting",
+            "API request connection error: network down",
+            "upstream request timeout: waiting",
+            "Error code: 401 - Unauthorized",
+            "Error code: 403 - Forbidden",
+            "Error code: 503 - No available channel",
+            '{"error":{"message":"unavailable"}}',
+            '{"detail":"network down"}',
+        ]
+        for text in cases:
+            variants = [(text,)] + [(text[:index], text[index:])
+                                    for index in range(1, len(text))]
+            variants.append(tuple(text))
+            for fragments in variants:
+                with self.subTest(family=text[:35], split=tuple(len(part) for part in fragments)):
+                    Event, env = load_event()
+                    event = Event("ask", asyncio.Event(), "test")
+                    async def stream():
+                        for fragment in fragments:
+                            yield chain(fragment)
+                    await event.send_streaming(stream())
+                    chunks = []
+                    while not event.text_queue.empty():
+                        chunks.append(event.text_queue.get_nowait())
+                    self.assertEqual(chunks, [env["_VC_ERROR_REPLY"], None])
+                    self.assertNotIn("private", "".join(str(chunk) for chunk in chunks))
+
+    async def test_normal_answers_include_prefix_and_json_counterexamples(self):
+        normals = [
+            "抱歉，我可以解释这个词。", "错误代码 503 是什么？", "错误是程序中的一个状态。",
+            "timeout 是指等待超时。", "upstream 在网络里是上游。", "API 可以通过身份认证。",
+            "API error 的定义如下。", "LLM 是大语言模型。", "LLM response 可以包含纯文本。",
+            "InternalServerError is an exception class.", "AuthenticationError 这个术语代表什么？",
+            "Error code: 503 means the service is temporarily unavailable.",
+            "I received Error code: 503 - No available earlier.", "This is normal text.",
+            "Today we explain HTTP 401 and 403.", "ConnectionError is a Python class.",
+            "HTTPError is a name, not an event.", "TimeoutError can be caught with try/except.",
+            "请求超时是一种常见现象。", "上游服务错误可能是短暂的。",
+            '{"error":null,"result":"ok"}', '{"error":false,"result":"ok"}',
+            '{"error":"","result":"ok"}', '{"detail":null,"status":"ok"}',
+        ]
+        _, env = load_event()
+        self.assertEqual(env["_VC_ERROR_PENDING_MAX"], 256)
+        for text in normals:
+            with self.subTest(normal=text):
+                Event, env = load_event()
+                self.assertIsNone(env["_voice_error_type"](text))
+                event = Event("ask", asyncio.Event(), "test")
+                async def stream():
+                    for letter in text:
+                        yield chain(letter)
+                await event.send_streaming(stream())
+                chunks = []
+                while not event.text_queue.empty():
+                    chunks.append(event.text_queue.get_nowait())
+                self.assertEqual("".join(chunk for chunk in chunks if chunk), text)
+                self.assertNotIn(env["_VC_ERROR_REPLY"], chunks)
 
     async def test_split_error_prefix_does_not_leak(self):
         async def stream():
@@ -200,6 +338,14 @@ class StreamingEventTests(unittest.IsolatedAsyncioTestCase):
         await event.send(chain("Error occurred during AI execution.\nError Type: ValueError\nError Message: secret"))
         await event.send(chain("hello。"))
         self.assertEqual(event.responses, [self.env["_VC_ERROR_REPLY"], "hello。"])
+        self.assertEqual(await self.drain(), [])
+
+    async def test_whole_send_new_error(self):
+        self.env["VC_STREAMING"] = False
+        event = self.Event("hello", asyncio.Event(), "turn-4")
+        await event.send(chain("LLM response error: InternalServerError 503 - No available"))
+        await event.send(chain("Error code: 403 - Forbidden"))
+        self.assertEqual(event.responses, [self.env["_VC_ERROR_REPLY"]] * 2)
         self.assertEqual(await self.drain(), [])
 
     async def test_first_fragment_error_type_split_at_arbitrary_boundary(self):
@@ -310,7 +456,10 @@ class ReplyStreamTests(unittest.IsolatedAsyncioTestCase):
         reply = next(node for node in ast.walk(websocket) if isinstance(node, ast.AsyncFunctionDef) and node.name == "reply_stream")
         async def enqueue(text, turn):
             return event
+        _, error_env = load_event()
         env = {"asyncio": asyncio, "VC_STREAMING": True, "_timing": lambda *a, **kw: None,
+               "_voice_error_type": error_env["_voice_error_type"],
+               "_VC_ERROR_REPLY": error_env["_VC_ERROR_REPLY"], "logger": logging.getLogger("reply-test"),
                "_VC_FIRST_TEXT_SECONDS": 0.05, "_VC_GENERATION_SECONDS": 0.1,
                "turn_var": SimpleNamespace(get=lambda: {"turn": "test"}),
                "ws": SimpleNamespace(send_json=lambda message: asyncio.sleep(0)),
@@ -318,6 +467,36 @@ class ReplyStreamTests(unittest.IsolatedAsyncioTestCase):
                                        _schedule_voice_reap=lambda event: None)}
         exec(compile(ast.fix_missing_locations(ast.Module(body=[reply], type_ignores=[])), str(MAIN), "exec"), env)
         return env["reply_stream"]
+
+    async def test_empty_and_fallback_error_use_fixed_notice(self):
+        Event, env = load_event()
+        for response in [[], ["LLM response error: InternalServerError 503 - No available"]]:
+            with self.subTest(response=response):
+                event = Event("hello", asyncio.Event(), "test")
+                event.responses = response
+                await event.text_queue.put(None)
+                reply = self.make_reply(event)
+                self.assertEqual([part async for part in reply("ask", None)], [env["_VC_ERROR_REPLY"]])
+
+    async def test_python_exception_fixed_voice_notice_then_next_turn_works(self):
+        Event, env = load_event()
+        broken = Event("first", asyncio.Event(), "first-turn")
+        async def fail():
+            raise ValueError("unrepeatable upstream error secret-mark")
+            yield chain("not delivered")
+        first = self.make_reply(broken)("first", None)
+        with self.assertLogs("voice-test", "WARNING") as logs:
+            producer = asyncio.create_task(broken.send_streaming(fail()))
+            self.assertEqual([part async for part in first], [env["_VC_ERROR_REPLY"]])
+            await producer
+        self.assertNotIn("secret-mark", "".join(logs.output))
+        self.assertNotIn("secret-mark", "".join(part for part in broken.responses))
+        normal = Event("second", asyncio.Event(), "second-turn")
+        async def succeed():
+            yield chain("第二轮正常。")
+        producer = asyncio.create_task(normal.send_streaming(succeed()))
+        self.assertEqual([part async for part in self.make_reply(normal)("second", None)], ["第二轮正常。"])
+        await producer
 
     async def test_first_chunk_precedes_completion_and_close_does_not_cancel_runner(self):
         Event, _ = load_event()

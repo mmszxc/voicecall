@@ -17,10 +17,14 @@ def get_implementation():
     hook.decorator_list = []
     funcs = [node for node in TREE.body if isinstance(node, ast.FunctionDef)
              and node.name in ("_history_chars", "_voice_history_window", "_voice_history_trim_enabled", "_voice_history_limit")]
+    _switch_files = {
+        "history_trim_enabled": SimpleNamespace(read_text=lambda **k: "on"),
+        "history_trim_limit": SimpleNamespace(read_text=lambda **k: "8"),
+    }
     env = {"json": json, "logger": logging.getLogger("vc-history-test"),
            "VC_HISTORY_TRIM_ENABLED": True, "VOICECALL_HISTORY_LIMIT": 8,
-           "_VC_HISTORY_TRIM_SWITCH_FILE": SimpleNamespace(read_text=lambda **k: "on"),
-           "_VC_HISTORY_LIMIT_FILE": SimpleNamespace(read_text=lambda **k: "8"),
+           "resolve_switch": lambda name: _switch_files[name],
+           "_switch_files": _switch_files,
            "VOICECALL_UMO": UMO, "AstrMessageEvent": object}
     exec(compile(ast.fix_missing_locations(ast.Module(body=funcs + [hook], type_ignores=[])), str(SOURCE), "exec"), env)
     return env
@@ -93,7 +97,7 @@ class HistoryTrimTests(unittest.IsolatedAsyncioTestCase):
             self.assertIs(self.request.contexts, before)
 
     async def test_toggle_off_is_noop(self):
-        self.env["_VC_HISTORY_TRIM_SWITCH_FILE"] = SimpleNamespace(read_text=lambda **k: "off")
+        self.env["_switch_files"]["history_trim_enabled"] = SimpleNamespace(read_text=lambda **k: "off")
         before = self.request.contexts
         await self.apply()
         self.assertIs(self.request.contexts, before)
@@ -101,20 +105,20 @@ class HistoryTrimTests(unittest.IsolatedAsyncioTestCase):
     async def test_switch_absent_uses_default_and_invalid_fails_closed(self):
         def missing(**kw):
             raise FileNotFoundError("absent")
-        self.env["_VC_HISTORY_TRIM_SWITCH_FILE"] = SimpleNamespace(read_text=missing)
+        self.env["_switch_files"]["history_trim_enabled"] = SimpleNamespace(read_text=missing)
         self.env["VC_HISTORY_TRIM_ENABLED"] = False
         self.assertFalse(self.env["_voice_history_trim_enabled"]())
         self.env["VC_HISTORY_TRIM_ENABLED"] = True
         self.assertTrue(self.env["_voice_history_trim_enabled"]())
-        self.env["_VC_HISTORY_TRIM_SWITCH_FILE"] = SimpleNamespace(read_text=lambda **k: "unknown")
+        self.env["_switch_files"]["history_trim_enabled"] = SimpleNamespace(read_text=lambda **k: "unknown")
         self.assertFalse(self.env["_voice_history_trim_enabled"]())
 
     async def test_configurable_limit_and_invalid_limit_fail_closed(self):
-        self.env["_VC_HISTORY_LIMIT_FILE"] = SimpleNamespace(read_text=lambda **k: "6")
+        self.env["_switch_files"]["history_trim_limit"] = SimpleNamespace(read_text=lambda **k: "6")
         await self.apply()
         self.assertEqual(self.request.contexts, self.original[-12:])
         self.request.contexts = list(self.original)
-        self.env["_VC_HISTORY_LIMIT_FILE"] = SimpleNamespace(read_text=lambda **k: "999")
+        self.env["_switch_files"]["history_trim_limit"] = SimpleNamespace(read_text=lambda **k: "999")
         with self.assertLogs("vc-history-test", "WARNING"):
             await self.apply()
         self.assertEqual(self.request.contexts, self.original)
@@ -122,11 +126,11 @@ class HistoryTrimTests(unittest.IsolatedAsyncioTestCase):
     async def test_missing_limit_file_uses_default_and_bad_encoding_fails_closed(self):
         def missing(**kw):
             raise FileNotFoundError("absent")
-        self.env["_VC_HISTORY_LIMIT_FILE"] = SimpleNamespace(read_text=missing)
+        self.env["_switch_files"]["history_trim_limit"] = SimpleNamespace(read_text=missing)
         self.assertEqual(self.env["_voice_history_limit"](), 8)
         def unreadable(**kw):
             raise UnicodeError("bad encoding")
-        self.env["_VC_HISTORY_LIMIT_FILE"] = SimpleNamespace(read_text=unreadable)
+        self.env["_switch_files"]["history_trim_limit"] = SimpleNamespace(read_text=unreadable)
         with self.assertLogs("vc-history-test", "WARNING"):
             await self.apply()
         self.assertEqual(self.request.contexts, self.original)
