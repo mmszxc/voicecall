@@ -1,0 +1,222 @@
+/* style.css — Voice call UI */
+
+*, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+
+:root {
+  --bg: #0d0d14;
+  --surface: #161622;
+  --border: #2a2a3e;
+  --text: #e0e0f0;
+  --text-muted: #7070a0;
+  --accent: #5b7fff;
+  --danger: #ff5555;
+  --orb-idle:     #2a2a4a;
+  --orb-conn:     #3a4a7a;
+  --orb-listen:   #2a4a3a;
+  --orb-user:     #4a7a2a;
+  --orb-think:    #5a3a7a;
+  --orb-speak:    #3a6a9a;
+  --orb-error:    #7a2a2a;
+  --orb-glow:     rgba(91,127,255,0.4);
+}
+
+body {
+  background: var(--bg);
+  color: var(--text);
+  font-family: 'Segoe UI', system-ui, sans-serif;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  min-height: 100vh;
+  padding: 1.5rem 1rem;
+  gap: 1.2rem;
+}
+
+h1 {
+  font-size: 1.3rem;
+  font-weight: 600;
+  letter-spacing: 0.05em;
+  color: var(--text-muted);
+}
+
+/* ── Orb ─────────────────────────────────────────────────────────────────── */
+.orb {
+  --level-scale: 1;
+  width: 180px;
+  height: 180px;
+  border-radius: 50%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  transition: background 0.4s, box-shadow 0.3s;
+  transform: scale(var(--level-scale));
+  transition: transform 0.08s ease-out, background 0.4s, box-shadow 0.3s;
+}
+
+.orb.state-idle         { background: radial-gradient(circle at 40% 35%, #3a3a60, var(--orb-idle)); }
+.orb.state-connecting   { background: radial-gradient(circle at 40% 35%, #4a5a9a, var(--orb-conn)); animation: pulse 1.2s ease-in-out infinite; }
+.orb.state-listening    { background: radial-gradient(circle at 40% 35%, #3a6a4a, var(--orb-listen)); animation: breathe 3s ease-in-out infinite; }
+.orb.state-user_speaking{ background: radial-gradient(circle at 40% 35%, #6aaa3a, var(--orb-user)); animation: ripple 0.5s ease-in-out infinite alternate; }
+.orb.state-thinking     { background: radial-gradient(circle at 40% 35%, #7a4a9a, var(--orb-think)); animation: spin-glow 2s linear infinite; }
+.orb.state-speaking     { background: radial-gradient(circle at 40% 35%, #4a8aba, var(--orb-speak)); animation: ripple 0.3s ease-in-out infinite alternate; }
+.orb.state-error        { background: radial-gradient(circle at 40% 35%, #aa3a3a, var(--orb-error)); animation: shake 0.4s ease-in-out; }
+
+.orb::after {
+  content: '';
+  width: 160px;
+  height: 160px;
+  border-radius: 50%;
+  background: rgba(255,255,255,0.04);
+  backdrop-filter: blur(4px);
+}
+
+@keyframes pulse {
+  0%,100% { box-shadow: 0 0 20px var(--orb-glow); }
+  50% { box-shadow: 0 0 50px var(--orb-glow); }
+}
+@keyframes breathe {
+  0%,100% { transform: scale(calc(var(--level-scale) * 0.97)); }
+  50% { transform: scale(calc(var(--level-scale) * 1.03)); }
+}
+@keyframes ripple {
+  from { transform: scale(calc(var(--level-scale) * 0.98)); }
+  to   { transform: scale(calc(var(--level-scale) * 1.04)); }
+}
+@keyframes spin-glow {
+  0% { box-shadow: 0 0 30px #7a4a9a; filter: hue-rotate(0deg); }
+  100% { box-shadow: 0 0 30px #7a4a9a; filter: hue-rotate(360deg); }
+}
+@keyframes shake {
+  0%,100% { transform: translateX(0); }
+  25% { transform: translateX(-6px); }
+  75% { transform: translateX(6px); }
+}
+
+/* ── Status ──────────────────────────────────────────────────────────────── */
+#status-text {
+  font-size: 1rem;
+  color: var(--text-muted);
+  min-height: 1.5em;
+  text-align: center;
+}
+
+/* ── Buttons ─────────────────────────────────────────────────────────────── */
+.btn-row {
+  display: flex;
+  gap: 0.75rem;
+  align-items: center;
+}
+
+button {
+  cursor: pointer;
+  border: none;
+  border-radius: 999px;
+  font-size: 0.9rem;
+  transition: background 0.2s, transform 0.1s;
+}
+button:active { transform: scale(0.96); }
+
+#btn-call {
+  padding: 0.75rem 2.5rem;
+  font-size: 1.05rem;
+  font-weight: 600;
+  background: var(--accent);
+  color: #fff;
+  box-shadow: 0 4px 20px rgba(91,127,255,0.4);
+}
+#btn-call.active {
+  background: var(--danger);
+  box-shadow: 0 4px 20px rgba(255,85,85,0.4);
+}
+#btn-call:hover { filter: brightness(1.15); }
+
+#btn-mute, #btn-settings {
+  width: 44px; height: 44px;
+  display: flex; align-items: center; justify-content: center;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  color: var(--text);
+  font-size: 1.2rem;
+}
+#btn-mute.muted { background: var(--danger); color: #fff; }
+
+/* ── Transcript ──────────────────────────────────────────────────────────── */
+#transcript {
+  width: 100%;
+  max-width: 480px;
+  min-height: 100px;
+  max-height: 200px;
+  overflow-y: auto;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  padding: 0.75rem 1rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.4rem;
+}
+.transcript-line {
+  font-size: 0.88rem;
+  line-height: 1.4;
+  word-break: break-all;
+}
+.transcript-line.user      { color: #9ec8ff; }
+.transcript-line.assistant { color: #c8e8c8; }
+
+/* ── Settings panel ──────────────────────────────────────────────────────── */
+#settings-panel {
+  width: 100%;
+  max-width: 480px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  padding: 1rem 1.2rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.85rem;
+}
+#settings-panel h2 {
+  font-size: 0.95rem;
+  color: var(--text-muted);
+  font-weight: 600;
+  letter-spacing: 0.04em;
+}
+.setting-row {
+  display: flex;
+  flex-direction: column;
+  gap: 0.3rem;
+}
+.setting-row label {
+  font-size: 0.82rem;
+  color: var(--text-muted);
+}
+.setting-row input[type=range] {
+  width: 100%;
+  accent-color: var(--accent);
+}
+.setting-row input[type=text],
+.setting-row select {
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  color: var(--text);
+  padding: 0.4rem 0.6rem;
+  font-size: 0.88rem;
+  width: 100%;
+}
+#btn-save-settings {
+  align-self: flex-end;
+  padding: 0.5rem 1.5rem;
+  background: var(--accent);
+  color: #fff;
+  font-weight: 600;
+}
+.bypass-row {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  font-size: 0.88rem;
+  color: var(--text);
+  cursor: pointer;
+}
+input[type=range]:disabled { opacity: 0.4; }

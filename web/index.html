@@ -1,0 +1,58 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>语音通话</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <h1>语音通话</h1>
+
+  <div class="orb state-idle" id="orb"></div>
+
+  <p id="status-text">待机</p>
+
+  <div class="btn-row">
+    <button id="btn-mute" title="静音">🎙</button>
+    <button id="btn-call">开始通话</button>
+    <button id="btn-settings" title="设置">⚙</button>
+  </div>
+
+  <div id="transcript" role="log" aria-live="polite" aria-label="对话字幕"></div>
+
+  <section id="settings-panel" hidden>
+    <h2>设置</h2>
+
+    <div class="setting-row">
+      <label class="bypass-row">
+        <input type="checkbox" id="gate-bypass">
+        关闭噪声门 (bypass — 完全不做门控)
+      </label>
+    </div>
+
+    <div class="setting-row">
+      <label for="gate-slider">噪声门阈值: <span id="gate-value">-35 dBFS</span></label>
+      <input type="range" id="gate-slider" min="-66" max="-3" step="1" value="-35">
+      <small style="color:#606080;font-size:0.76rem">范围 −66 dBFS（极宽松）到 −3 dBFS（只通过响亮声音）</small>
+    </div>
+
+    <div class="setting-row">
+      <label for="device-select">输入设备</label>
+      <select id="device-select">
+        <option value="">默认麦克风</option>
+      </select>
+    </div>
+
+    <div class="setting-row">
+      <label for="ws-url">WebSocket 地址</label>
+      <input type="text" id="ws-url" placeholder="wss://host/ws">
+      <small style="color:#606080;font-size:0.76rem">本机测试: ws://localhost:8080/ws（mock_server.py 默认端口）</small>
+    </div>
+
+    <button id="btn-save-settings">保存</button>
+  </section>
+
+  <script type="module" src="main.js"></script>
+</body>
+</html>
