@@ -16,15 +16,8 @@ def get_implementation():
     hook = next(node for node in plugin.body if isinstance(node, ast.AsyncFunctionDef) and node.name == "trim_voicecall_history")
     hook.decorator_list = []
     funcs = [node for node in TREE.body if isinstance(node, ast.FunctionDef)
-             and node.name in ("_history_chars", "_voice_history_window", "_voice_history_trim_enabled", "_voice_history_limit")]
-    _switch_files = {
-        "history_trim_enabled": SimpleNamespace(read_text=lambda **k: "on"),
-        "history_trim_limit": SimpleNamespace(read_text=lambda **k: "8"),
-    }
+             and node.name in ("_history_chars", "_voice_history_window")]
     env = {"json": json, "logger": logging.getLogger("vc-history-test"),
-           "VC_HISTORY_TRIM_ENABLED": True, "VOICECALL_HISTORY_LIMIT": 8,
-           "resolve_switch": lambda name: _switch_files[name],
-           "_switch_files": _switch_files,
            "VOICECALL_UMO": UMO, "AstrMessageEvent": object}
     exec(compile(ast.fix_missing_locations(ast.Module(body=funcs + [hook], type_ignores=[])), str(SOURCE), "exec"), env)
     return env
@@ -41,9 +34,11 @@ class HistoryTrimTests(unittest.IsolatedAsyncioTestCase):
         self.env = get_implementation()
         self.original = turns(12)
         self.request = SimpleNamespace(contexts=list(self.original), system_prompt="persona + LivingMemory")
+        self.settings = SimpleNamespace(history_trim_enabled=True, history_trim_limit=8)
 
     async def apply(self, umo=UMO):
-        await self.env["trim_voicecall_history"](object(), SimpleNamespace(unified_msg_origin=umo), self.request)
+        plugin = SimpleNamespace(settings=self.settings)
+        await self.env["trim_voicecall_history"](plugin, SimpleNamespace(unified_msg_origin=umo), self.request)
 
     async def test_trims_8_complete_turns_and_logs_only_numbers(self):
         with self.assertLogs("vc-history-test", "INFO") as records:
@@ -97,43 +92,23 @@ class HistoryTrimTests(unittest.IsolatedAsyncioTestCase):
             self.assertIs(self.request.contexts, before)
 
     async def test_toggle_off_is_noop(self):
-        self.env["_switch_files"]["history_trim_enabled"] = SimpleNamespace(read_text=lambda **k: "off")
+        self.settings.history_trim_enabled = False
         before = self.request.contexts
         await self.apply()
         self.assertIs(self.request.contexts, before)
 
-    async def test_switch_absent_uses_default_and_invalid_fails_closed(self):
-        def missing(**kw):
-            raise FileNotFoundError("absent")
-        self.env["_switch_files"]["history_trim_enabled"] = SimpleNamespace(read_text=missing)
-        self.env["VC_HISTORY_TRIM_ENABLED"] = False
-        self.assertFalse(self.env["_voice_history_trim_enabled"]())
-        self.env["VC_HISTORY_TRIM_ENABLED"] = True
-        self.assertTrue(self.env["_voice_history_trim_enabled"]())
-        self.env["_switch_files"]["history_trim_enabled"] = SimpleNamespace(read_text=lambda **k: "unknown")
-        self.assertFalse(self.env["_voice_history_trim_enabled"]())
+    async def test_config_default_enabled_and_disabled(self):
+        await self.apply()
+        self.assertEqual(self.request.contexts, self.original[-16:])
+        self.request.contexts = list(self.original)
+        self.settings.history_trim_enabled = False
+        await self.apply()
+        self.assertEqual(self.request.contexts, self.original)
 
-    async def test_configurable_limit_and_invalid_limit_fail_closed(self):
-        self.env["_switch_files"]["history_trim_limit"] = SimpleNamespace(read_text=lambda **k: "6")
+    async def test_configurable_limit_from_panel(self):
+        self.settings.history_trim_limit = 6
         await self.apply()
         self.assertEqual(self.request.contexts, self.original[-12:])
-        self.request.contexts = list(self.original)
-        self.env["_switch_files"]["history_trim_limit"] = SimpleNamespace(read_text=lambda **k: "999")
-        with self.assertLogs("vc-history-test", "WARNING"):
-            await self.apply()
-        self.assertEqual(self.request.contexts, self.original)
-
-    async def test_missing_limit_file_uses_default_and_bad_encoding_fails_closed(self):
-        def missing(**kw):
-            raise FileNotFoundError("absent")
-        self.env["_switch_files"]["history_trim_limit"] = SimpleNamespace(read_text=missing)
-        self.assertEqual(self.env["_voice_history_limit"](), 8)
-        def unreadable(**kw):
-            raise UnicodeError("bad encoding")
-        self.env["_switch_files"]["history_trim_limit"] = SimpleNamespace(read_text=unreadable)
-        with self.assertLogs("vc-history-test", "WARNING"):
-            await self.apply()
-        self.assertEqual(self.request.contexts, self.original)
 
     async def test_unpaired_tool_refused(self):
         self.request.contexts[-2:] = [

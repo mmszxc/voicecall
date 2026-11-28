@@ -172,8 +172,8 @@ class ProviderTests(unittest.IsolatedAsyncioTestCase):
         async def send_json(message):sent.append(message)
         state={'turn':'test-id','sentence':0}
         env={'asyncio':asyncio,'time':time,'logger':logging.getLogger('tts-provider-test'),
-             'self':SimpleNamespace(context=SimpleNamespace(get_provider_by_id=get_provider_by_id)),
-             'voicecall_tts_provider_id':lambda:provider_id,
+             'self':SimpleNamespace(context=SimpleNamespace(get_provider_by_id=get_provider_by_id),
+                                    settings=SimpleNamespace(tts_provider_id=provider_id)),
              'turn_var':SimpleNamespace(get=lambda:state),'tts_to_pcm24':tts,
              '_timing':lambda *args,**kwargs:log.append((args,kwargs)),
              'ws':SimpleNamespace(send_json=send_json),'tts_error_turns':set()}

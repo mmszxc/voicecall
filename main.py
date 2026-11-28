@@ -17,6 +17,7 @@ from pathlib import Path
 from aiohttp import web, WSMsgType
 from astrbot.api import logger
 from astrbot.api.event import filter
+from astrbot.api import AstrBotConfig
 from astrbot.api.star import Context, Star, register
 from astrbot.core.platform.astr_message_event import AstrMessageEvent
 from astrbot.core.platform.astrbot_message import AstrBotMessage, MessageMember
@@ -24,21 +25,17 @@ from astrbot.core.platform.message_session import MessageSession
 from astrbot.core.platform.message_type import MessageType
 from astrbot.core.platform.platform_metadata import PlatformMetadata
 from astrbot.core.message.components import Plain
-from .h_bridge import FRAME_BYTES, VoiceCallBridge, stt_from_pcm, tts_to_pcm24, voicecall_tts_provider_id
+from .h_bridge import FRAME_BYTES, VoiceCallBridge, stt_from_pcm, tts_to_pcm24
 from .server.session.text_splitter import SentenceSplitter
 from .server.tls_selfsigned import resolve_tls
-from .server.paths import resolve_cert_pair, resolve_switch
+from .server.paths import resolve_cert_pair
+from .server.plugin_config import VoiceCallSettings, load_settings, migrate_legacy_switches
 
 PLUGIN_DIR = Path(__file__).resolve().parent
 VOICECALL_UMO = "voicecall:FriendMessage:voicecall-test"
-HTTPS_PORT = 443
 VC_STREAMING = True  # Set False to revert voicecall-only LLM streaming.
-VC_HISTORY_TRIM_ENABLED = True  # Default if the optional switch file is absent.
-VOICECALL_HISTORY_LIMIT = 8  # Default user-turn count; never cut inside a tool exchange.
 _VC_PREVIOUS_WAIT_SECONDS = 8.0
 _VC_ABANDON_SECONDS = 12.0
-_VC_FIRST_TEXT_SECONDS = 30.0
-_VC_GENERATION_SECONDS = 90.0
 _VC_ERROR_REPLY = "抱歉，我这边出了点问题，请再说一次。"
 # One declarative table supplies both detection and pending-stream prefixes.
 # Anchors are complete diagnostic heads (no arbitrary "error" word match).
@@ -169,40 +166,6 @@ def _voice_plain_text(chain) -> str:
     if any(not isinstance(part, Plain) for part in components):
         return ""
     return "".join(part.text for part in components if isinstance(part.text, str))
-
-
-def _voice_history_trim_enabled() -> bool:
-    """Read an optional private per-turn switch; absence retains the default."""
-    try:
-        value = resolve_switch("history_trim_enabled").read_text(encoding="ascii").strip().lower()
-    except FileNotFoundError:
-        return VC_HISTORY_TRIM_ENABLED
-    except (OSError, UnicodeError):
-        logger.warning("VC_HISTORY_TRIM switch_unreadable=1")
-        return False
-    if value in ("1", "true", "on"):
-        return True
-    if value in ("0", "false", "off"):
-        return False
-    logger.warning("VC_HISTORY_TRIM switch_invalid=1")
-    return False
-
-
-def _voice_history_limit() -> int | None:
-    """Bound a private per-turn limit; invalid/unreadable overrides fail closed."""
-    try:
-        raw = resolve_switch("history_trim_limit").read_text(encoding="ascii").strip()
-    except FileNotFoundError:
-        return VOICECALL_HISTORY_LIMIT
-    except (OSError, UnicodeError):
-        logger.warning("VC_HISTORY_TRIM limit_unreadable=1")
-        return None
-    if raw.isascii() and raw.isdecimal() and 1 <= len(raw) <= 2:
-        value = int(raw)
-        if 1 <= value <= 32:
-            return value
-    logger.warning("VC_HISTORY_TRIM limit_invalid=1")
-    return None
 
 
 def _history_chars(contexts: list) -> int:
@@ -450,28 +413,32 @@ class VoiceCallEvent(AstrMessageEvent):
 
 @register("astrbot_plugin_voicecall", "voicecall", "Voice call prototype", "0.1.0")
 class VoiceCallPlugin(Star):
-    def __init__(self, context: Context, config: dict | None = None):
+    def __init__(self, context: Context, config: AstrBotConfig):
         super().__init__(context)
-        self.config = config or {}
+        self.config = config
+        migrate_legacy_switches(config)
+        self.settings: VoiceCallSettings = load_settings(config)
         self.runner: web.AppRunner | None = None
         self.site: web.TCPSite | None = None
         self.https_site: web.TCPSite | None = None
         self._server_task: asyncio.Task | None = None
         self._stopping = False
-        self._bridge = VoiceCallBridge()
+        self._websockets: set[web.WebSocketResponse] = set()
+        self._ws_sessions: set = set()
+        self._bridge = VoiceCallBridge(max_sessions=self.settings.max_sessions)
         self._last_voice_event: VoiceCallEvent | None = None
         self._voice_submit_lock = asyncio.Lock()
         self._reap_tasks: set[asyncio.Task] = set()
 
     @filter.on_llm_request()
     async def trim_voicecall_history(self, event: AstrMessageEvent, req) -> None:
-        if event.unified_msg_origin != VOICECALL_UMO or not _voice_history_trim_enabled():
+        if event.unified_msg_origin != VOICECALL_UMO or not self.settings.history_trim_enabled:
             return
         before = req.contexts
         if not isinstance(before, list):
             logger.info("VC_HISTORY_TRIM before=0 after=0 before_chars=0 after_chars=0 status=invalid_config")
             return
-        after, status = _voice_history_window(before, _voice_history_limit())
+        after, status = _voice_history_window(before, self.settings.history_trim_limit)
         if status == "trimmed":
             req.contexts = after
         logger.info("VC_HISTORY_TRIM before=%d after=%d before_chars=%d after_chars=%d status=%s",
@@ -490,43 +457,113 @@ class VoiceCallPlugin(Star):
         app.router.add_static("/", str(PLUGIN_DIR / "web"), show_index=False)
         self.runner = web.AppRunner(app, access_log=None)
         await self.runner.setup()
-        self.site = web.TCPSite(self.runner, "0.0.0.0", 18080)
-        await self.site.start()
-        logger.info("VoiceCall prototype HTTP listening on 0.0.0.0:18080")
         try:
-            _https_cert, _https_key = resolve_cert_pair()
-            _data_dir = PLUGIN_DIR / "data" / "certs"
-            cert_path, key_path, _tls_src = resolve_tls(_https_cert, _https_key, _data_dir)
-            if cert_path is None:
-                raise ssl.SSLError("no usable certificate (real or self-signed)")
-            tls = ssl.create_default_context(ssl.Purpose.CLIENT_AUTH)
-            tls.load_cert_chain(str(cert_path), str(key_path))
-            self.https_site = web.TCPSite(self.runner, "0.0.0.0", HTTPS_PORT,
-                                          ssl_context=tls)
-            await self.https_site.start()
-            logger.info("VoiceCall HTTPS listening on 0.0.0.0:%d (tls=%s)", HTTPS_PORT, _tls_src)
-        except (OSError, ssl.SSLError) as exc:
-            logger.warning("VoiceCall HTTPS unavailable on port %d: %s", HTTPS_PORT, exc)
-            self.https_site = None
-
-    async def terminate(self):
-        self._stopping = True
-        if self.runner:
+            self.site = web.TCPSite(self.runner, "0.0.0.0", self.settings.http_port)
+            await self.site.start()
+            logger.info("VoiceCall prototype HTTP listening on 0.0.0.0:%d", self.settings.http_port)
+            if self.settings.https_enabled:
+                try:
+                    _https_cert, _https_key = resolve_cert_pair()
+                    _data_dir = PLUGIN_DIR / "data" / "certs"
+                    cert_path, key_path, _tls_src = resolve_tls(_https_cert, _https_key, _data_dir)
+                    if cert_path is None:
+                        raise ssl.SSLError("no usable certificate (real or self-signed)")
+                    tls = ssl.create_default_context(ssl.Purpose.CLIENT_AUTH)
+                    tls.load_cert_chain(str(cert_path), str(key_path))
+                    self.https_site = web.TCPSite(self.runner, "0.0.0.0", self.settings.https_port,
+                                                  ssl_context=tls)
+                    await self.https_site.start()
+                    logger.info("VoiceCall HTTPS listening on 0.0.0.0:%d (tls=%s)",
+                                self.settings.https_port, _tls_src)
+                except (OSError, ssl.SSLError) as exc:
+                    logger.warning("VoiceCall HTTPS unavailable port=%d error_type=%s",
+                                   self.settings.https_port, type(exc).__name__)
+                    self.https_site = None
+        except BaseException:
             await self.runner.cleanup()
             self.runner = None
             self.site = None
             self.https_site = None
+            raise
+
+    async def terminate(self):
+        self._stopping = True
+        for session in tuple(self._ws_sessions):
+            try:
+                await session.close()
+            except Exception as exc:
+                logger.warning("VC_ERROR stage=session_close error_type=%s", type(exc).__name__)
+        self._ws_sessions.clear()
+        for ws in tuple(self._websockets):
+            try:
+                await ws.close(code=1001, message=b"plugin reload")
+            except Exception as exc:
+                logger.warning("VC_ERROR stage=ws_close error_type=%s", type(exc).__name__)
+        self._websockets.clear()
+        event = self._last_voice_event
+        self._last_voice_event = None
+        if event is not None:
+            try:
+                event.stop_event()
+            except Exception as exc:
+                logger.warning("VC_ERROR stage=event_stop error_type=%s", type(exc).__name__)
+            # AstrBot does not expose the dispatcher runner task here. The only
+            # task owned by this event is the one entered by send_streaming.
+            task = getattr(event, "streaming_task", None)
+            if task is not None and task is not asyncio.current_task():
+                try:
+                    if not task.done():
+                        task.cancel()
+                    await asyncio.gather(task, return_exceptions=True)
+                except Exception as exc:
+                    logger.warning("VC_ERROR stage=stream_close error_type=%s", type(exc).__name__)
+        tasks = tuple(self._reap_tasks)
+        self._reap_tasks.clear()
+        for task in tasks:
+            try:
+                if not task.done() and task is not asyncio.current_task():
+                    task.cancel()
+            except Exception as exc:
+                logger.warning("VC_ERROR stage=reap_cancel error_type=%s", type(exc).__name__)
+        if tasks:
+            try:
+                await asyncio.gather(*tasks, return_exceptions=True)
+            except Exception as exc:
+                logger.warning("VC_ERROR stage=reap_wait error_type=%s", type(exc).__name__)
+        server_task = self._server_task
+        self._server_task = None
+        if server_task is not None and server_task is not asyncio.current_task():
+            try:
+                if not server_task.done():
+                    server_task.cancel()
+                await asyncio.gather(server_task, return_exceptions=True)
+            except Exception as exc:
+                logger.warning("VC_ERROR stage=server_task error_type=%s", type(exc).__name__)
+        runner = self.runner
+        self.runner = None
+        self.site = None
+        self.https_site = None
+        if runner is not None:
+            try:
+                await runner.cleanup()
+            except Exception as exc:
+                logger.warning("VC_ERROR stage=runner_cleanup error_type=%s", type(exc).__name__)
 
     async def index(self, request: web.Request):
         return web.FileResponse(PLUGIN_DIR / "web" / "index.html")
 
     async def websocket(self, request: web.Request):
         ws = web.WebSocketResponse(heartbeat=30, max_msg_size=1024 * 1024)
+        if self._stopping:
+            raise web.HTTPServiceUnavailable()
         await ws.prepare(request)
+        self._websockets.add(ws)
         acquired = await self._bridge.acquire()
         if not acquired:
-            await ws.send_json({"type": "error", "code": "busy", "message": "At most two calls"})
+            await ws.send_json({"type": "error", "code": "busy",
+                                "message": f"At most {self.settings.max_sessions} calls"})
             await ws.close()
+            self._websockets.discard(ws)
             return ws
         session = None
         # Connection prefix keeps response_id unique across concurrent clients/restarts.
@@ -550,6 +587,8 @@ class VoiceCallPlugin(Star):
                             elapsed_ms=(time.monotonic_ns() - started) // 1_000_000)
 
             async def reply_stream(text, response_ctx):
+                if self._stopping:
+                    return
                 turn_state = turn_var.get()
                 turn = turn_state["turn"] if turn_state is not None else ""
                 if not VC_STREAMING:
@@ -565,7 +604,8 @@ class VoiceCallPlugin(Star):
                 try:
                     while True:
                         elapsed = asyncio.get_running_loop().time() - started
-                        deadline = _VC_FIRST_TEXT_SECONDS if not sent else _VC_GENERATION_SECONDS
+                        deadline = (self.settings.llm_first_text_timeout_s if not sent
+                                    else self.settings.llm_total_timeout_s)
                         remaining = deadline - elapsed
                         if remaining <= 0:
                             timed_out = True
@@ -625,7 +665,7 @@ class VoiceCallPlugin(Star):
                 sentence = 0
                 turn = ""
                 started = time.monotonic_ns()
-                provider_id = voicecall_tts_provider_id()
+                provider_id = self.settings.tts_provider_id
                 if turn_state is not None:
                     turn_state["sentence"] += 1
                     sentence = turn_state["sentence"]
@@ -685,6 +725,7 @@ class VoiceCallPlugin(Star):
                     session = self._bridge.new_session(send_json, send_bytes,
                                                        transcribe, reply_stream, synthesize,
                                                        metrics_callback=on_metrics)
+                    self._ws_sessions.add(session)
                 return session
 
             async for msg in ws:
@@ -708,6 +749,7 @@ class VoiceCallPlugin(Star):
                     elif kind == "stop":
                         if session is not None:
                             await session.close()
+                            self._ws_sessions.discard(session)
                             session = None
                         await ws.send_json({"type": "state", "state": "idle"})
                     elif kind in {"start", "playback_done"}:
@@ -732,9 +774,11 @@ class VoiceCallPlugin(Star):
             if session is not None:
                 with contextlib.suppress(Exception):
                     await session.close()
+                self._ws_sessions.discard(session)
             await self._bridge.release()
             with contextlib.suppress(Exception):
                 await ws.close()
+            self._websockets.discard(ws)
         return ws
 
     async def handle_debug_text(self, ws: web.WebSocketResponse, text: str):
@@ -759,7 +803,11 @@ class VoiceCallPlugin(Star):
 
     async def _enqueue_synthetic_event(self, text: str, turn: str = "") -> VoiceCallEvent:
         """Serialize voicecall submission behind the previous response generator."""
+        if self._stopping:
+            raise RuntimeError("VoiceCall plugin reloading")
         async with self._voice_submit_lock:
+            if self._stopping:
+                raise RuntimeError("VoiceCall plugin reloading")
             previous = self._last_voice_event
             if previous and not previous.done.is_set():
                 try:
@@ -795,6 +843,13 @@ class VoiceCallPlugin(Star):
                     # task until send_streaming is entered; surface this gap.
                     logger.warning("VC_OVERLAP turn=%s runner_task_unavailable=1",
                                    event.turn or "none")
+                    # stop_event can bypass send_streaming entirely; release the
+                    # predecessor gate when there is no streaming finally to do it.
+                    event.done.set()
+                elif event.streaming_task.done() and not event.done.is_set():
+                    # Defensive: the streaming task has already finished, so
+                    # its cleanup cannot be raced by releasing the gate here.
+                    event.done.set()
             finally:
                 event.reap_task = None
         task = asyncio.create_task(reap())

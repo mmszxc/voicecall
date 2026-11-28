@@ -410,7 +410,8 @@ class TurnGateTests(unittest.IsolatedAsyncioTestCase):
                "logger": logger, "_timing": lambda *a, **k: None}
         exec(compile(ast.fix_missing_locations(ast.Module(body=methods, type_ignores=[])), str(MAIN), "exec"), env)
         holder = SimpleNamespace(_voice_submit_lock=asyncio.Lock(), _last_voice_event=None,
-                                 _reap_tasks=set(), context=SimpleNamespace(get_event_queue=lambda: queue))
+                                 _stopping=False, _reap_tasks=set(),
+                                 context=SimpleNamespace(get_event_queue=lambda: queue))
         holder._schedule_voice_reap = lambda event: env["_schedule_voice_reap"](holder, event)
         async def enqueue(text, turn):
             return await env["_enqueue_synthetic_event"](holder, text, turn)
@@ -448,6 +449,93 @@ class TurnGateTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(any("forced_reap=1" in line for line in log.output))
         self.assertTrue(any("count=1" in line for line in log.output))
 
+    async def test_finished_streaming_task_without_done_is_defensively_released(self):
+        queue = asyncio.Queue()
+        holder, enqueue = self.make_plugin_methods(queue)
+        first = await enqueue("finished", "a")
+        async def finished():
+            return None
+        first.streaming_task = asyncio.create_task(finished())
+        await first.streaming_task
+        self.assertFalse(first.done.is_set())
+        with self.assertLogs("gate-test", "WARNING") as log:
+            holder._schedule_voice_reap(first)
+            await asyncio.wait_for(first.done.wait(), 0.3)
+        self.assertTrue(any("forced_reap=1" in line for line in log.output))
+        self.assertFalse(any("runner_task_unavailable=1" in line for line in log.output))
+        second = await asyncio.wait_for(enqueue("next", "b"), 0.25)
+        second.done.set()
+
+    async def test_streaming_reap_waits_for_streaming_finally_cleanup(self):
+        queue = asyncio.Queue()
+        holder, enqueue = self.make_plugin_methods(queue)
+        first = await enqueue("first", "a")
+        entered = asyncio.Event()
+        cleanup_started = asyncio.Event()
+        allow_cleanup = asyncio.Event()
+        async def stream():
+            entered.set()
+            try:
+                await asyncio.Event().wait()
+                yield chain("not reached")
+            finally:
+                cleanup_started.set()
+                await allow_cleanup.wait()
+        producer = asyncio.create_task(first.send_streaming(stream()))
+        await asyncio.wait_for(entered.wait(), 0.2)
+        holder._schedule_voice_reap(first)
+        with self.assertLogs("gate-test", "WARNING") as log:
+            await asyncio.wait_for(cleanup_started.wait(), 0.3)
+        # The reaper cancels the streaming task, but must not release done
+        # until send_streaming's own finally completes (including cleanup).
+        self.assertTrue(cleanup_started.is_set())
+        self.assertFalse(producer.done())
+        self.assertFalse(first.done.is_set())
+        allow_cleanup.set()
+        with self.assertRaises(asyncio.CancelledError):
+            await producer
+        self.assertTrue(first.done.is_set())
+        self.assertTrue(any("forced_reap=1" in line for line in log.output))
+        with self.assertNoLogs("gate-test", "WARNING"):
+            second = await asyncio.wait_for(enqueue("after cleanup", "b"), 0.25)
+        second.done.set()
+
+    async def test_unstarted_overlap_disconnect_reconnect_releases_predecessor(self):
+        queue = asyncio.Queue()
+        holder, enqueue = self.make_plugin_methods(queue)
+        first = await enqueue("overlap", "a")
+        # The browser disconnects before AstrBot starts send_streaming.
+        # In this case stop_event prevents the only usual done.set path.
+        holder._schedule_voice_reap(first)
+        with self.assertLogs("gate-test", "WARNING") as log:
+            await asyncio.wait_for(first.done.wait(), 0.3)
+        self.assertTrue(any("runner_task_unavailable=1" in line for line in log.output))
+        self.assertTrue(any("forced_reap=1" in line for line in log.output))
+        self.assertIsNone(first.streaming_task)
+        # A newly connected session must not hit the old event's 8s gate.
+        with self.assertNoLogs("gate-test", "WARNING"):
+            second = await asyncio.wait_for(enqueue("new session", "b"), 0.25)
+        self.assertIs(holder._last_voice_event, second)
+        second.done.set()
+        with self.assertNoLogs("gate-test", "WARNING"):
+            third = await asyncio.wait_for(enqueue("next turn", "c"), 0.25)
+        self.assertIs(holder._last_voice_event, third)
+        third.done.set()
+
+    async def test_normal_completion_and_interruption_never_force_reap(self):
+        queue = asyncio.Queue()
+        holder, enqueue = self.make_plugin_methods(queue)
+        completed = await enqueue("normal", "a")
+        completed.done.set()  # normal send_streaming finally
+        holder._schedule_voice_reap(completed)
+        interrupted = await enqueue("interrupted", "b")
+        interrupted.done.set()  # interrupted streaming_task finally
+        holder._schedule_voice_reap(interrupted)
+        with self.assertNoLogs("gate-test", "WARNING"):
+            resumed = await asyncio.wait_for(enqueue("resumed", "c"), 0.25)
+        self.assertFalse(holder._reap_tasks)
+        resumed.done.set()
+
 
 class ReplyStreamTests(unittest.IsolatedAsyncioTestCase):
     def make_reply(self, event):
@@ -460,10 +548,11 @@ class ReplyStreamTests(unittest.IsolatedAsyncioTestCase):
         env = {"asyncio": asyncio, "VC_STREAMING": True, "_timing": lambda *a, **kw: None,
                "_voice_error_type": error_env["_voice_error_type"],
                "_VC_ERROR_REPLY": error_env["_VC_ERROR_REPLY"], "logger": logging.getLogger("reply-test"),
-               "_VC_FIRST_TEXT_SECONDS": 0.05, "_VC_GENERATION_SECONDS": 0.1,
                "turn_var": SimpleNamespace(get=lambda: {"turn": "test"}),
                "ws": SimpleNamespace(send_json=lambda message: asyncio.sleep(0)),
-               "self": SimpleNamespace(_enqueue_synthetic_event=enqueue,
+               "self": SimpleNamespace(_enqueue_synthetic_event=enqueue, _stopping=False,
+                                       settings=SimpleNamespace(llm_first_text_timeout_s=0.05,
+                                                                llm_total_timeout_s=0.1),
                                        _schedule_voice_reap=lambda event: None)}
         exec(compile(ast.fix_missing_locations(ast.Module(body=[reply], type_ignores=[])), str(MAIN), "exec"), env)
         return env["reply_stream"]

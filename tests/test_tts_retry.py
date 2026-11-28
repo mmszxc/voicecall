@@ -97,8 +97,9 @@ class RetryTests(unittest.IsolatedAsyncioTestCase):
         async def fail(provider, text):
             raise RuntimeError("429 sensitive")
         state = {"turn": "t1", "sentence": 0}
-        env = {"asyncio": asyncio, "self": SimpleNamespace(context=SimpleNamespace(get_provider_by_id=provider)),
-               "voicecall_tts_provider_id": lambda: "mimo_tts", "turn_var": SimpleNamespace(get=lambda: state),
+        env = {"asyncio": asyncio, "self": SimpleNamespace(context=SimpleNamespace(get_provider_by_id=provider),
+                       settings=SimpleNamespace(tts_provider_id="mimo_tts")),
+               "turn_var": SimpleNamespace(get=lambda: state),
                "_timing": lambda *a, **k: None, "time": time,
                "tts_to_pcm24": fail, "ws": SimpleNamespace(send_json=send_json),
                "tts_error_turns": set(), "logger": logging.getLogger("tts-test")}

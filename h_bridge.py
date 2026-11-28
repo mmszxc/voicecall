@@ -204,13 +204,14 @@ class VoiceCallBridge:
     The caller must release() in a WebSocket finally block.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, max_sessions: int = MAX_SESSIONS) -> None:
         self._active = 0
+        self.max_sessions = max_sessions
         self._limiter = asyncio.Lock()
 
     async def acquire(self) -> bool:
         async with self._limiter:
-            if self._active >= MAX_SESSIONS:
+            if self._active >= self.max_sessions:
                 return False
             self._active += 1
             return True
