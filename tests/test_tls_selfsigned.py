@@ -11,8 +11,8 @@ import pytest
 cryptography = pytest.importorskip("cryptography")
 
 from astrbot_plugin_voicecall.server.tls_selfsigned import (
-    _can_load, _cert_days_remaining, _cert_san_ips, _collect_lan_ips,
-    _generate_cert, resolve_tls,
+    _can_load, _cert_days_remaining, _cert_san_dns, _cert_san_ips, _collect_lan_ips,
+    _generate_cert, _parse_extra_san, resolve_tls,
 )
 
 
@@ -163,6 +163,119 @@ def test_resolve_tls_regenerates_when_ip_missing_from_san(tmp_path, monkeypatch)
 
 # ---------------------------------------------------------------------------
 # Log safety: logs must not contain cert/key PEM content
+# ---------------------------------------------------------------------------
+
+# ---------------------------------------------------------------------------
+# _parse_extra_san
+# ---------------------------------------------------------------------------
+
+def test_parse_extra_san_empty_string():
+    ips, dns = _parse_extra_san("")
+    assert ips == [] and dns == []
+
+
+def test_parse_extra_san_valid_ipv4():
+    ips, dns = _parse_extra_san("203.0.113.10")
+    assert ips == ["203.0.113.10"] and dns == []
+
+
+def test_parse_extra_san_valid_hostname():
+    ips, dns = _parse_extra_san("voice.example.com")
+    assert ips == [] and dns == ["voice.example.com"]
+
+
+def test_parse_extra_san_mixed():
+    ips, dns = _parse_extra_san("203.0.113.10,voice.example.com,203.0.113.11")
+    assert set(ips) == {"203.0.113.10", "203.0.113.11"}
+    assert dns == ["voice.example.com"]
+
+
+def test_parse_extra_san_invalid_items_ignored(caplog):
+    import logging
+    with caplog.at_level(logging.WARNING):
+        ips, dns = _parse_extra_san("not an ip!,valid.host.com,also bad##")
+    assert ips == []
+    assert dns == ["valid.host.com"]
+    assert "invalid item ignored" in caplog.text
+
+
+def test_parse_extra_san_max_8_items():
+    raw = ",".join(f"10.0.0.{i}" for i in range(1, 12))
+    ips, dns = _parse_extra_san(raw)
+    assert len(ips) == 8
+
+
+# ---------------------------------------------------------------------------
+# extra_san in cert generation and resolve_tls
+# ---------------------------------------------------------------------------
+
+def test_generate_cert_includes_extra_ip(tmp_path):
+    cert = tmp_path / "test.crt"
+    key = tmp_path / "test.key"
+    _generate_cert(cert, key, ["127.0.0.1"], extra_ips=["203.0.113.1"])
+    san_ips = _cert_san_ips(cert)
+    assert "203.0.113.1" in san_ips
+
+
+def test_generate_cert_includes_extra_dns(tmp_path):
+    cert = tmp_path / "test.crt"
+    key = tmp_path / "test.key"
+    _generate_cert(cert, key, ["127.0.0.1"], extra_dns=["voice.example.com"])
+    san_dns = _cert_san_dns(cert)
+    assert "voice.example.com" in san_dns
+
+
+def test_resolve_tls_extra_san_ip_in_cert(tmp_path):
+    data_dir = tmp_path / "data"
+    missing = tmp_path / "no.crt"
+    missing_key = tmp_path / "no.key"
+    out_cert, _, source = resolve_tls(missing, missing_key, data_dir,
+                                      extra_san="203.0.113.42")
+    assert source == "selfsigned"
+    assert "203.0.113.42" in _cert_san_ips(out_cert)
+
+
+def test_resolve_tls_regenerates_when_extra_san_missing(tmp_path):
+    data_dir = tmp_path / "data"
+    data_dir.mkdir()
+    ss_cert = data_dir / "lan-selfsigned.crt"
+    ss_key = data_dir / "lan-selfsigned.key"
+    # Pre-generate cert without extra IP
+    _generate_cert(ss_cert, ss_key, ["127.0.0.1"])
+    mtime_before = ss_cert.stat().st_mtime
+
+    missing = tmp_path / "no.crt"
+    missing_key = tmp_path / "no.key"
+    _, _, source = resolve_tls(missing, missing_key, data_dir,
+                               extra_san="203.0.113.99")
+    assert source == "selfsigned"
+    mtime_after = ss_cert.stat().st_mtime
+    assert mtime_after != mtime_before, "cert should regenerate when extra_san IP is missing"
+    assert "203.0.113.99" in _cert_san_ips(ss_cert)
+
+
+def test_resolve_tls_no_regen_when_extra_san_already_present(tmp_path, monkeypatch):
+    data_dir = tmp_path / "data"
+    data_dir.mkdir()
+    ss_cert = data_dir / "lan-selfsigned.crt"
+    ss_key = data_dir / "lan-selfsigned.key"
+    monkeypatch.setattr(
+        "astrbot_plugin_voicecall.server.tls_selfsigned._collect_lan_ips",
+        lambda: ["127.0.0.1"],
+    )
+    # Pre-generate cert including the extra IP
+    _generate_cert(ss_cert, ss_key, ["127.0.0.1"], extra_ips=["203.0.113.5"])
+    mtime_before = ss_cert.stat().st_mtime
+
+    missing = tmp_path / "no.crt"
+    missing_key = tmp_path / "no.key"
+    _, _, source = resolve_tls(missing, missing_key, data_dir,
+                               extra_san="203.0.113.5")
+    assert source == "selfsigned"
+    mtime_after = ss_cert.stat().st_mtime
+    assert mtime_after == mtime_before, "cert should NOT regenerate when extra_san IP is already present"
+
+
 # ---------------------------------------------------------------------------
 
 def test_logs_do_not_contain_cert_content(tmp_path, caplog):

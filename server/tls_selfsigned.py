@@ -10,6 +10,7 @@ import datetime
 import ipaddress
 import logging
 import os
+import re
 import socket
 import ssl
 import tempfile
@@ -19,9 +20,46 @@ from typing import Optional, Tuple
 logger = logging.getLogger(__name__)
 
 _CERT_FILE = "lan-selfsigned.crt"
+_HOSTNAME_RE = re.compile(
+    r'^[a-zA-Z0-9]([a-zA-Z0-9\-]{0,61}[a-zA-Z0-9])?'
+    r'(\.[a-zA-Z0-9]([a-zA-Z0-9\-]{0,61}[a-zA-Z0-9])?)*$'
+)
 _KEY_FILE = "lan-selfsigned.key"
 _EXPIRY_WARN_DAYS = 30
 _VALIDITY_DAYS = 825
+
+
+def _parse_extra_san(raw: str) -> tuple[list[str], list[str]]:
+    """Parse comma-separated IPs/hostnames from extra_san config string.
+
+    Returns (extra_ips, extra_dns). Invalid items are ignored with VC_CONFIG warning.
+    At most 8 valid items total.
+    """
+    extra_ips: list[str] = []
+    extra_dns: list[str] = []
+    if not raw or not raw.strip():
+        return extra_ips, extra_dns
+    total = 0
+    for item in raw.split(","):
+        item = item.strip()
+        if not item:
+            continue
+        if total >= 8:
+            logger.warning("VC_CONFIG extra_san exceeds 8 items; remaining items ignored")
+            break
+        try:
+            ipaddress.ip_address(item)
+            extra_ips.append(item)
+            total += 1
+            continue
+        except ValueError:
+            pass
+        if _HOSTNAME_RE.match(item) and len(item) <= 253:
+            extra_dns.append(item)
+            total += 1
+        else:
+            logger.warning("VC_CONFIG extra_san invalid item ignored (not an IP or hostname)")
+    return extra_ips, extra_dns
 
 
 def _collect_lan_ips() -> list[str]:
@@ -59,6 +97,18 @@ def _cert_san_ips(cert_path: Path) -> set[str]:
         return set()
 
 
+def _cert_san_dns(cert_path: Path) -> set[str]:
+    """Return DNS names found in certificate SAN."""
+    try:
+        from cryptography import x509
+        data = cert_path.read_bytes()
+        cert = x509.load_pem_x509_certificate(data)
+        san = cert.extensions.get_extension_for_class(x509.SubjectAlternativeName)
+        return {str(d) for d in san.value.get_values_for_type(x509.DNSName)}
+    except Exception:
+        return set()
+
+
 def _cert_days_remaining(cert_path: Path) -> int:
     try:
         from cryptography import x509
@@ -79,7 +129,9 @@ def _can_load(cert_path: Path, key_path: Path) -> bool:
         return False
 
 
-def _generate_cert(cert_path: Path, key_path: Path, lan_ips: list[str]) -> None:
+def _generate_cert(cert_path: Path, key_path: Path, lan_ips: list[str],
+                   extra_ips: list[str] | None = None,
+                   extra_dns: list[str] | None = None) -> None:
     from cryptography import x509
     from cryptography.hazmat.primitives import hashes, serialization
     from cryptography.hazmat.primitives.asymmetric import rsa
@@ -93,7 +145,22 @@ def _generate_cert(cert_path: Path, key_path: Path, lan_ips: list[str]) -> None:
         x509.oid.NameOID.COMMON_NAME, "voicecall-selfsigned")])
 
     san_dns = [x509.DNSName("localhost"), x509.DNSName(hostname)]
+    for dns in (extra_dns or []):
+        san_dns.append(x509.DNSName(dns))
+
     san_ip = [x509.IPAddress(ipaddress.IPv4Address(ip)) for ip in lan_ips]
+    seen_ips: set[str] = set(lan_ips)
+    for ip_str in (extra_ips or []):
+        if ip_str in seen_ips:
+            continue
+        seen_ips.add(ip_str)
+        try:
+            san_ip.append(x509.IPAddress(ipaddress.IPv4Address(ip_str)))
+        except ValueError:
+            try:
+                san_ip.append(x509.IPAddress(ipaddress.IPv6Address(ip_str)))
+            except ValueError:
+                pass
 
     cert = (
         x509.CertificateBuilder()
@@ -139,6 +206,7 @@ def resolve_tls(
     real_cert: Path,
     real_key: Path,
     data_dir: Path,
+    extra_san: str = "",
 ) -> Tuple[Optional[Path], Optional[Path], str]:
     """Return (cert_path, key_path, source) where source is 'real'|'selfsigned'|'none'.
 
@@ -161,6 +229,7 @@ def resolve_tls(
     ss_cert = data_dir / _CERT_FILE
     ss_key = data_dir / _KEY_FILE
     lan_ips = _collect_lan_ips()
+    extra_ips, extra_dns = _parse_extra_san(extra_san)
 
     need_generate = False
     if not ss_cert.exists() or not ss_key.exists():
@@ -174,18 +243,21 @@ def resolve_tls(
         reason = "expiring"
     else:
         existing_ips = _cert_san_ips(ss_cert)
-        missing = set(lan_ips) - existing_ips
-        if missing:
+        existing_dns = _cert_san_dns(ss_cert)
+        missing_ips = (set(lan_ips) | set(extra_ips)) - existing_ips
+        missing_dns = set(extra_dns) - existing_dns
+        if missing_ips or missing_dns:
             need_generate = True
-            reason = f"ip_mismatch(missing={sorted(missing)})"
+            reason = (f"san_mismatch(missing_ips={sorted(missing_ips)},"
+                      f"missing_dns={sorted(missing_dns)})")
         else:
             reason = "reused"
 
     if need_generate:
         try:
-            _generate_cert(ss_cert, ss_key, lan_ips)
+            _generate_cert(ss_cert, ss_key, lan_ips, extra_ips, extra_dns)
             logger.info("VC_TLS source=generated cert=%s ip_count=%d reason=%s",
-                        ss_cert, len(lan_ips), reason)
+                        ss_cert, len(lan_ips) + len(extra_ips), reason)
         except Exception as exc:
             logger.warning("VC_TLS self-signed generation failed: %s", exc)
             return None, None, "none"

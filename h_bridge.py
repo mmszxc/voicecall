@@ -27,6 +27,10 @@ FRAME_BYTES = 1024
 SAMPLE_RATE = 16000
 _LOG = logging.getLogger(__name__)
 _TTS_TEMP_DIR = Path(get_astrbot_temp_path()).resolve()
+
+
+class _FfmpegMissingError(Exception):
+    """Raised only when the ffmpeg subprocess binary is not found."""
 _TTS_RETRY_DELAYS = (0.8, 1.6)
 _TTS_RETRY_DEADLINE = 12.0  # Extra retries only; provider's own timeouts are configured upstream.
 VC_TTS_PROVIDER_ID = 'mimo_tts'
@@ -136,11 +140,14 @@ async def _tts_once(provider, text: str) -> bytes:
     try:
         def decode() -> bytes:
             # MiMo may return MP3, WAV or another format; ffmpeg normalizes it.
-            process = subprocess.run(
-                ['ffmpeg', '-v', 'error', '-nostdin', '-i', str(path),
-                 '-f', 's16le', '-acodec', 'pcm_s16le', '-ac', '1', '-ar', '24000', 'pipe:1'],
-                capture_output=True, timeout=45, check=False,
-            )
+            try:
+                process = subprocess.run(
+                    ['ffmpeg', '-v', 'error', '-nostdin', '-i', str(path),
+                     '-f', 's16le', '-acodec', 'pcm_s16le', '-ac', '1', '-ar', '24000', 'pipe:1'],
+                    capture_output=True, timeout=45, check=False,
+                )
+            except FileNotFoundError:
+                raise _FfmpegMissingError('ffmpeg binary not found') from None
             if process.returncode:
                 raise RuntimeError(f'TTS decoding failed ({process.returncode})')
             return process.stdout
@@ -184,6 +191,11 @@ async def tts_to_pcm24(provider, text: str) -> bytes:
             raise ValueError('TTS returned empty PCM')
         except asyncio.CancelledError:
             raise
+        except _FfmpegMissingError:
+            failures += 1
+            _LOG.warning('VC_TTS_FALLBACK attempts=%d elapsed_ms=%d error_type=ffmpeg_missing',
+                         failures, int((time.monotonic() - started) * 1000))
+            raise RuntimeError('TTS unavailable: ffmpeg not found') from None
         except Exception as exc:
             failures += 1
             last_error = exc

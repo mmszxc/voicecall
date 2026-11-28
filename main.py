@@ -8,6 +8,7 @@ import json
 import logging
 import os
 import re
+import shutil
 import ssl
 import time
 import uuid
@@ -429,6 +430,9 @@ class VoiceCallPlugin(Star):
         self._last_voice_event: VoiceCallEvent | None = None
         self._voice_submit_lock = asyncio.Lock()
         self._reap_tasks: set[asyncio.Task] = set()
+        if not shutil.which('ffmpeg'):
+            logger.warning('VC_DEPS ffmpeg not found; TTS decoding will fail'
+                           ' — install ffmpeg and ensure it is in PATH')
 
     @filter.on_llm_request()
     async def trim_voicecall_history(self, event: AstrMessageEvent, req) -> None:
@@ -465,7 +469,8 @@ class VoiceCallPlugin(Star):
                 try:
                     _https_cert, _https_key = resolve_cert_pair()
                     _data_dir = PLUGIN_DIR / "data" / "certs"
-                    cert_path, key_path, _tls_src = resolve_tls(_https_cert, _https_key, _data_dir)
+                    cert_path, key_path, _tls_src = resolve_tls(
+                        _https_cert, _https_key, _data_dir, self.settings.extra_san)
                     if cert_path is None:
                         raise ssl.SSLError("no usable certificate (real or self-signed)")
                     tls = ssl.create_default_context(ssl.Purpose.CLIENT_AUTH)

@@ -51,7 +51,7 @@ def test_resolve_cert_pair_returns_plugin_paths(tmp_path):
 
 
 def test_resolve_cert_pair_no_legacy(tmp_path):
-    # Even if /root/voicecall/certs exists on disk, we never look there
+    # Even if legacy absolute paths exist on disk, we never look there
     with patch.object(_paths_mod, "plugin_root", tmp_path):
         cert, key = resolve_cert_pair()
     assert "/root" not in str(cert)

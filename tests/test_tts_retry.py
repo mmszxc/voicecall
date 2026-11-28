@@ -28,7 +28,8 @@ class RetryTests(unittest.IsolatedAsyncioTestCase):
             return result
         env = {"asyncio": asyncio, "time": time, "_tts_once": once,
                "_TTS_RETRY_DELAYS": (0, 0), "_TTS_RETRY_DEADLINE": clock_deadline,
-               "_LOG": logging.getLogger("tts-test")}
+               "_LOG": logging.getLogger("tts-test"),
+               "_FfmpegMissingError": type('_FfmpegMissingError', (Exception,), {})}
         retry = extract_function(ROOT / "h_bridge.py", "tts_to_pcm24", env)
         return retry, history
 
@@ -64,7 +65,8 @@ class RetryTests(unittest.IsolatedAsyncioTestCase):
             await asyncio.Event().wait()
         env = {"asyncio": asyncio, "time": time, "_tts_once": forever,
                "_TTS_RETRY_DELAYS": (0, 0), "_TTS_RETRY_DEADLINE": 0.025,
-               "_LOG": logging.getLogger("tts-test")}
+               "_LOG": logging.getLogger("tts-test"),
+               "_FfmpegMissingError": type('_FfmpegMissingError', (Exception,), {})}
         retry = extract_function(ROOT / "h_bridge.py", "tts_to_pcm24", env)
         with self.assertRaises(RuntimeError):
             await asyncio.wait_for(retry(None, "private"), 0.5)
@@ -76,7 +78,8 @@ class RetryTests(unittest.IsolatedAsyncioTestCase):
             return b""
         env = {"asyncio": asyncio, "time": time, "_tts_once": once,
                "_TTS_RETRY_DELAYS": (0.8, 1.6), "_TTS_RETRY_DEADLINE": 0.03,
-               "_LOG": logging.getLogger("tts-test")}
+               "_LOG": logging.getLogger("tts-test"),
+               "_FfmpegMissingError": type('_FfmpegMissingError', (Exception,), {})}
         retry = extract_function(ROOT / "h_bridge.py", "tts_to_pcm24", env)
         started = time.monotonic()
         with self.assertRaises(RuntimeError):

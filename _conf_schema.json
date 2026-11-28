@@ -1,11 +1,12 @@
 {
   "http_port": {"description": "HTTP 监听端口；仅用于 voicecall，默认 18080。保存后插件自动重载，会断开正在进行的通话并重新绑定端口/加载模型。", "type": "int", "default": 18080},
   "https_enabled": {"description": "启用同源 HTTPS/WSS；默认启用。保存后插件自动重载，会断开正在进行的通话并重新绑定端口/加载模型。", "type": "bool", "default": true},
-  "https_port": {"description": "HTTPS/WSS 监听端口，默认 443。保存后插件自动重载，会断开正在进行的通话并重新绑定端口/加载模型。", "type": "int", "default": 443},
+  "https_port": {"description": "HTTPS/WSS 监听端口，默认 18443（非特权端口，无需 root）。若要使用 443，需 root 或授予 CAP_NET_BIND_SERVICE。保存后插件自动重载，会断开正在进行的通话并重新绑定端口/加载模型。", "type": "int", "default": 18443},
   "history_trim_enabled": {"description": "仅裁剪 voicecall 会话历史，默认启用；保存后自动重载并断开通话。", "type": "bool", "default": true},
   "history_trim_limit": {"description": "保留最近完整 user 轮数，1–32，默认 8；保存后自动重载并断开通话。", "type": "int", "default": 8},
   "tts_provider_id": {"description": "仅 voicecall 使用的在线 TTS provider ID：mimo_tts 或 mimo_tts_clone；默认 mimo_tts，保存后自动重载并断开通话。", "type": "string", "default": "mimo_tts", "options": ["mimo_tts", "mimo_tts_clone"]},
   "llm_first_text_timeout_s": {"description": "LLM 首字等待秒数，默认 30；保存后自动重载并断开通话。", "type": "int", "default": 30},
   "llm_total_timeout_s": {"description": "LLM 整轮总等待秒数，默认 90；保存后自动重载并断开通话。", "type": "int", "default": 90},
-  "max_sessions": {"description": "同时接入的 voicecall 会话数，默认 2；保存后自动重载并断开通话。", "type": "int", "default": 2}
+  "max_sessions": {"description": "同时接入的 voicecall 会话数，默认 2；保存后自动重载并断开通话。", "type": "int", "default": 2},
+  "extra_san": {"description": "自签证书额外 SAN（逗号分隔的 IP 或主机名，例如 203.0.113.10,voice.example.com）；用于云主机公网 IP 不在网卡上的场景。最多 8 项，非法项忽略并告警。保存后插件自动重载。", "type": "string", "default": ""}
 }

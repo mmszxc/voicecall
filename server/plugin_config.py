@@ -15,13 +15,14 @@ _logger = logging.getLogger(__name__)
 class VoiceCallSettings:
     http_port: int = 18080
     https_enabled: bool = True
-    https_port: int = 443
+    https_port: int = 18443
     history_trim_enabled: bool = True
     history_trim_limit: int = 8
     tts_provider_id: str = "mimo_tts"
     llm_first_text_timeout_s: int = 30
     llm_total_timeout_s: int = 90
     max_sessions: int = 2
+    extra_san: str = ""
 
 
 _DEFAULTS = VoiceCallSettings()
@@ -46,8 +47,10 @@ def _validated(name: str, value: Any) -> Any:
         valid = type(value) is bool
     elif type(default) is int:
         valid = type(value) is int
-    else:
+    elif name == "tts_provider_id":
         valid = type(value) is str and value in ("mimo_tts", "mimo_tts_clone")
+    else:
+        valid = type(value) is str
     if not valid:
         _warn_once(name, "invalid_type_or_value")
         return default

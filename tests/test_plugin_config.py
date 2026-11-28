@@ -181,13 +181,15 @@ class PluginConfigTests(unittest.TestCase):
         init = next(node for node in plugin.body if isinstance(node, ast.FunctionDef) and node.name == '__init__')
         class_def = ast.ClassDef(name='Concrete', bases=[ast.Name(id='Star', ctx=ast.Load())],
                                  keywords=[], body=[init], decorator_list=[])
+        import shutil as _shutil
         scope = {'Star': type('Star', (), {'__init__': lambda self, context: setattr(self, 'context', context)}),
                  'Context': Context, 'AstrBotConfig': FakeConfig,
                  'VoiceCallSettings': self.module.VoiceCallSettings,
                  'load_settings': self.module.load_settings,
                  'migrate_legacy_switches': self.module.migrate_legacy_switches,
                  'VoiceCallBridge': lambda **kwargs: types.SimpleNamespace(max_sessions=kwargs['max_sessions']),
-                 'web': types.SimpleNamespace(WebSocketResponse=object), 'asyncio': asyncio}
+                 'web': types.SimpleNamespace(WebSocketResponse=object), 'asyncio': asyncio,
+                 'shutil': _shutil, 'logger': __import__('logging').getLogger('test-plugin-init')}
         exec(compile(ast.fix_missing_locations(ast.Module(body=[class_def], type_ignores=[])),
                      '<main>', 'exec'), scope)
         config = FakeConfig({'http_port': 19080, 'https_enabled': False,
@@ -200,6 +202,32 @@ class PluginConfigTests(unittest.TestCase):
                          (19080, False, 9, 'mimo_tts_clone', 3, 42))
         self.assertEqual(instance._bridge.max_sessions, 3)
         self.assertTrue((self.data / '.config_migrated').exists())
+
+    def test_https_port_default_is_18443_not_443(self):
+        settings = self.module.load_settings(FakeConfig())
+        self.assertEqual(settings.https_port, 18443)
+
+    def test_existing_443_https_port_config_is_preserved(self):
+        # Saved config with explicit https_port=443 must not be overwritten by default change
+        config = FakeConfig({'https_port': 443})
+        settings = self.module.load_settings(config)
+        self.assertEqual(settings.https_port, 443)
+
+    def test_extra_san_default_is_empty_string(self):
+        settings = self.module.load_settings(FakeConfig())
+        self.assertEqual(settings.extra_san, "")
+
+    def test_extra_san_accepts_any_string(self):
+        config = FakeConfig({'extra_san': '203.0.113.10,voice.example.com'})
+        settings = self.module.load_settings(config)
+        self.assertEqual(settings.extra_san, '203.0.113.10,voice.example.com')
+
+    def test_extra_san_invalid_type_falls_back_to_empty(self):
+        config = FakeConfig({'extra_san': 12345})
+        with self.assertLogs(self.module.__name__, 'WARNING') as log:
+            settings = self.module.load_settings(config)
+        self.assertEqual(settings.extra_san, "")
+        self.assertIn('VC_CONFIG field=extra_san', ' '.join(log.output))
 
     def test_runtime_paths_do_not_read_switch_files(self):
         source = (ROOT / 'main.py').read_text(encoding='utf8')

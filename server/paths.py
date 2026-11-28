@@ -1,7 +1,7 @@
 """paths.py — Centralised path resolution for voicecall plugin.
 
 All paths are resolved relative to the plugin root directory only.
-No legacy /root/voicecall fallback.
+No legacy absolute-path fallback.
 """
 from __future__ import annotations
 
