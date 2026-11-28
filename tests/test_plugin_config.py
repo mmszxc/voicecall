@@ -182,6 +182,7 @@ class PluginConfigTests(unittest.TestCase):
         class_def = ast.ClassDef(name='Concrete', bases=[ast.Name(id='Star', ctx=ast.Load())],
                                  keywords=[], body=[init], decorator_list=[])
         import shutil as _shutil
+        from astrbot_plugin_voicecall.server.ffmpeg_path import resolve_ffmpeg as _resolve_ffmpeg
         scope = {'Star': type('Star', (), {'__init__': lambda self, context: setattr(self, 'context', context)}),
                  'Context': Context, 'AstrBotConfig': FakeConfig,
                  'VoiceCallSettings': self.module.VoiceCallSettings,
@@ -189,7 +190,9 @@ class PluginConfigTests(unittest.TestCase):
                  'migrate_legacy_switches': self.module.migrate_legacy_switches,
                  'VoiceCallBridge': lambda **kwargs: types.SimpleNamespace(max_sessions=kwargs['max_sessions']),
                  'web': types.SimpleNamespace(WebSocketResponse=object), 'asyncio': asyncio,
-                 'shutil': _shutil, 'logger': __import__('logging').getLogger('test-plugin-init')}
+                 'shutil': _shutil, 'logger': __import__('logging').getLogger('test-plugin-init'),
+                 'resolve_ffmpeg': _resolve_ffmpeg,
+                 'PLUGIN_DIR': ROOT}
         exec(compile(ast.fix_missing_locations(ast.Module(body=[class_def], type_ignores=[])),
                      '<main>', 'exec'), scope)
         config = FakeConfig({'http_port': 19080, 'https_enabled': False,

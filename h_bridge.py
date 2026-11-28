@@ -123,7 +123,7 @@ async def stt_from_pcm(provider, pcm: bytes) -> str:
             path.unlink(missing_ok=True)
 
 
-async def _tts_once(provider, text: str) -> bytes:
+async def _tts_once(provider, text: str, ffmpeg_exe: str | None = None) -> bytes:
     """Decode one TTS result, then clean up only that provider-owned temp file."""
     returned = await provider.get_audio(text)
     if not returned:
@@ -137,12 +137,13 @@ async def _tts_once(provider, text: str) -> bytes:
                   path.suffix.lower() == '.wav' and
                   not path.is_symlink() and not _TTS_TEMP_DIR.is_symlink())
     import subprocess
+    exe = ffmpeg_exe or 'ffmpeg'
     try:
         def decode() -> bytes:
             # MiMo may return MP3, WAV or another format; ffmpeg normalizes it.
             try:
                 process = subprocess.run(
-                    ['ffmpeg', '-v', 'error', '-nostdin', '-i', str(path),
+                    [exe, '-v', 'error', '-nostdin', '-i', str(path),
                      '-f', 's16le', '-acodec', 'pcm_s16le', '-ac', '1', '-ar', '24000', 'pipe:1'],
                     capture_output=True, timeout=45, check=False,
                 )
@@ -163,7 +164,7 @@ async def _tts_once(provider, text: str) -> bytes:
                 _LOG.warning('Could not remove generated TTS temporary file', exc_info=True)
 
 
-async def tts_to_pcm24(provider, text: str) -> bytes:
+async def tts_to_pcm24(provider, text: str, ffmpeg_exe: str | None = None) -> bytes:
     """Retry empty audio and provider failures twice, with a bounded total duration.
 
     A final failure is reported by the caller to the browser, not silently skipped.
@@ -185,7 +186,7 @@ async def tts_to_pcm24(provider, text: str) -> bytes:
             remaining = _TTS_RETRY_DEADLINE - (time.monotonic() - started)
             if remaining <= 0:
                 break
-            pcm = await asyncio.wait_for(_tts_once(provider, text), timeout=remaining)
+            pcm = await asyncio.wait_for(_tts_once(provider, text, ffmpeg_exe), timeout=remaining)
             if pcm:
                 return pcm
             raise ValueError('TTS returned empty PCM')

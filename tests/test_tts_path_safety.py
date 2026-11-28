@@ -148,10 +148,11 @@ class PreparePrivateDepsTests(unittest.TestCase):
 # ---------------------------------------------------------------------------
 
 class FfmpegPreCheckTests(unittest.TestCase):
-    def _load_plugin_init(self):
+    def _load_plugin_init(self, resolve_ffmpeg_fn):
         """Extract VoiceCallPlugin.__init__ body for isolated testing."""
         import ast, types as _types
-        root = Path(__file__).resolve().parents[1]
+        from pathlib import Path as _Path
+        root = _Path(__file__).resolve().parents[1]
         tree = ast.parse((root / 'main.py').read_text(encoding='utf8'))
         plugin = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == 'VoiceCallPlugin')
         init = next(n for n in plugin.body if isinstance(n, ast.FunctionDef) and n.name == '__init__')
@@ -164,6 +165,8 @@ class FfmpegPreCheckTests(unittest.TestCase):
             'migrate_legacy_switches': lambda c: None,
             'VoiceCallBridge': lambda **kw: _types.SimpleNamespace(max_sessions=kw.get('max_sessions', 2)),
             'web': _types.SimpleNamespace(WebSocketResponse=object),
+            'resolve_ffmpeg': resolve_ffmpeg_fn,
+            'PLUGIN_DIR': root,
         }
         cls_node = ast.ClassDef(name='Concrete',
                                 bases=[ast.Name(id='Star', ctx=ast.Load())],
@@ -180,21 +183,23 @@ class FfmpegPreCheckTests(unittest.TestCase):
         return scope['Concrete'], FakeCfg
 
     def test_ffmpeg_missing_logs_vc_deps_warning_once(self):
-        Concrete, FakeCfg = self._load_plugin_init()
-        with patch('shutil.which', return_value=None) as mock_which, \
-             self.assertLogs('ffmpeg-test', 'WARNING') as cm:
+        Concrete, FakeCfg = self._load_plugin_init(lambda _d: (None, ''))
+        with self.assertLogs('ffmpeg-test', 'WARNING') as cm:
             Concrete(object(), FakeCfg())
-        mock_which.assert_called_with('ffmpeg')
         self.assertEqual(sum(1 for line in cm.output if 'VC_DEPS' in line), 1)
         self.assertTrue(any('ffmpeg' in line.lower() for line in cm.output))
 
     def test_ffmpeg_present_no_vc_deps_warning(self):
-        Concrete, FakeCfg = self._load_plugin_init()
-        with patch('shutil.which', return_value='/usr/bin/ffmpeg'):
-            # Should not raise; no VC_DEPS warning
-            import logging
-            with self.assertNoLogs('ffmpeg-test', 'WARNING'):
-                Concrete(object(), FakeCfg())
+        Concrete, FakeCfg = self._load_plugin_init(lambda _d: ('/usr/bin/ffmpeg', 'system'))
+        import logging
+        with self.assertNoLogs('ffmpeg-test', 'WARNING'):
+            Concrete(object(), FakeCfg())
+
+    def test_ffmpeg_present_logs_source(self):
+        Concrete, FakeCfg = self._load_plugin_init(lambda _d: ('/fake/ffmpeg', 'imageio'))
+        with self.assertLogs('ffmpeg-test', 'INFO') as cm:
+            Concrete(object(), FakeCfg())
+        self.assertTrue(any('source=imageio' in line for line in cm.output))
 
 
 class FfmpegNoRetryTests(unittest.IsolatedAsyncioTestCase):
@@ -202,7 +207,7 @@ class FfmpegNoRetryTests(unittest.IsolatedAsyncioTestCase):
         """_FfmpegMissingError from _tts_once must not trigger TTS retry loop."""
         call_count = 0
 
-        async def _tts_once_raises(_provider, _text):
+        async def _tts_once_raises(_provider, _text, _exe=None):
             nonlocal call_count
             call_count += 1
             raise h_bridge._FfmpegMissingError('ffmpeg not found')
@@ -221,7 +226,7 @@ class FfmpegNoRetryTests(unittest.IsolatedAsyncioTestCase):
         """Non-FileNotFoundError exceptions still go through retry loop."""
         call_count = 0
 
-        async def _tts_once_raises(_provider, _text):
+        async def _tts_once_raises(_provider, _text, _exe=None):
             nonlocal call_count
             call_count += 1
             raise RuntimeError('provider down')

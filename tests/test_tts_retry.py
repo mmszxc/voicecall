@@ -20,7 +20,7 @@ def extract_function(path, name, env):
 class RetryTests(unittest.IsolatedAsyncioTestCase):
     def make_retry(self, outcomes, *, clock_deadline=12):
         history = []
-        async def once(provider, text):
+        async def once(provider, text, ffmpeg_exe=None):
             history.append(text)
             result = outcomes.pop(0)
             if isinstance(result, Exception):
@@ -61,7 +61,7 @@ class RetryTests(unittest.IsolatedAsyncioTestCase):
         self.assertLessEqual(len(history), 1)
 
     async def test_deadline_bounds_hung_provider(self):
-        async def forever(provider, text):
+        async def forever(provider, text, ffmpeg_exe=None):
             await asyncio.Event().wait()
         env = {"asyncio": asyncio, "time": time, "_tts_once": forever,
                "_TTS_RETRY_DELAYS": (0, 0), "_TTS_RETRY_DEADLINE": 0.025,
@@ -73,7 +73,7 @@ class RetryTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_backoff_is_included_in_strict_deadline(self):
         attempts = []
-        async def once(provider, text):
+        async def once(provider, text, ffmpeg_exe=None):
             attempts.append(text)
             return b""
         env = {"asyncio": asyncio, "time": time, "_tts_once": once,
@@ -97,11 +97,11 @@ class RetryTests(unittest.IsolatedAsyncioTestCase):
             sent.append(message)
         def provider(provider_id):
             return object()
-        async def fail(provider, text):
+        async def fail(provider, text, ffmpeg_exe=None):
             raise RuntimeError("429 sensitive")
         state = {"turn": "t1", "sentence": 0}
         env = {"asyncio": asyncio, "self": SimpleNamespace(context=SimpleNamespace(get_provider_by_id=provider),
-                       settings=SimpleNamespace(tts_provider_id="mimo_tts")),
+                       settings=SimpleNamespace(tts_provider_id="mimo_tts"), _ffmpeg_exe=None),
                "turn_var": SimpleNamespace(get=lambda: state),
                "_timing": lambda *a, **k: None, "time": time,
                "tts_to_pcm24": fail, "ws": SimpleNamespace(send_json=send_json),

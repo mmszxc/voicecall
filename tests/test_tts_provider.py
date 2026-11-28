@@ -165,7 +165,7 @@ class ProviderTests(unittest.IsolatedAsyncioTestCase):
         def get_provider_by_id(name):
             selected.append(name)
             return None if missing else marker
-        async def tts(provider,text):
+        async def tts(provider,text,ffmpeg_exe=None):
             attempts.append((provider,text))
             if fail: raise RuntimeError('sensitive token in failure')
             return b'\x00\x00'
@@ -173,7 +173,8 @@ class ProviderTests(unittest.IsolatedAsyncioTestCase):
         state={'turn':'test-id','sentence':0}
         env={'asyncio':asyncio,'time':time,'logger':logging.getLogger('tts-provider-test'),
              'self':SimpleNamespace(context=SimpleNamespace(get_provider_by_id=get_provider_by_id),
-                                    settings=SimpleNamespace(tts_provider_id=provider_id)),
+                                    settings=SimpleNamespace(tts_provider_id=provider_id),
+                                    _ffmpeg_exe=None),
              'turn_var':SimpleNamespace(get=lambda:state),'tts_to_pcm24':tts,
              '_timing':lambda *args,**kwargs:log.append((args,kwargs)),
              'ws':SimpleNamespace(send_json=send_json),'tts_error_turns':set()}

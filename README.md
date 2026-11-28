@@ -12,12 +12,10 @@
 - AstrBot 版本需要是 v4.x。
 - 项目结构：`server/session/` 包含会话处理；`server/vad/` 包含 VAD 与说话边界检测（`vad.py`、`turn_detector.py`）。
 - AstrBot 需有可用的 STT（语音识别）与 TTS（语音合成）服务。插件使用 AstrBot 当前可用的 STT provider；TTS 默认 provider id 是 `mimo_tts`，可在插件配置面板选择。
-- 需要 **ffmpeg**（用于 TTS 音频解码）。缺少时插件启动会记录 `VC_DEPS` 警告，TTS 功能无法使用。安装方式：
-  ```bash
-  # Debian/Ubuntu
-  sudo apt install -y ffmpeg
-  ```
-  无 root 时可把静态二进制（`ffmpeg`/`ffprobe`）放入服务专属目录（如 `/opt/<程序目录>/bin`），然后在服务的 `Environment=PATH=...` 中加入该目录，确保 AstrBot 进程能找到 `ffmpeg`。
+- 需要 **ffmpeg**（用于 TTS 音频解码）。插件通过 `requirements.txt` 中的 **`imageio-ffmpeg`**（BSD-2-Clause）自动随依赖安装，其中捆绑了各平台静态 ffmpeg 二进制（由 imageio-ffmpeg 分发，ffmpeg 本身为 GPL/LGPL 构建；详见 [imageio-ffmpeg PyPI 页面](https://pypi.org/project/imageio-ffmpeg/)）。**无需手动安装系统 ffmpeg**。
+  - 若 `imageio-ffmpeg` 安装失败，可手动执行 `uv pip install imageio-ffmpeg` 或 `pip install imageio-ffmpeg`，或把 ffmpeg 静态二进制放入插件目录 `bin/ffmpeg`（Windows 为 `bin/ffmpeg.exe`）。
+  - 系统 PATH 中的 ffmpeg 作为最终兜底（优先级最低）。
+  - 仓库不内置 ffmpeg 二进制；插件启动时会记录 `VC_DEPS` 日志说明解析来源（`source=imageio/plugin-bin/system`）；找不到时记录 `source=none` 警告，TTS 功能不可用。
 - 需要 ONNX Runtime。本仓库已包含 `models/silero_vad_v4.onnx`（Silero VAD v4，MIT 许可，来源：[snakers4/silero-vad](https://github.com/snakers4/silero-vad)，SHA256 `A35EBF52FD3CE5F1469B2A36158DBA761BC47B973EA3382B3186CA15B1F5AF28`，版权声明见 [`models/LICENSE-silero-vad.txt`](models/LICENSE-silero-vad.txt)）；新用户无需手动下载模型。ONNX Runtime 本身须由管理员按服务环境安装/准备。
 - 浏览器麦克风需 HTTPS 安全上下文。插件监听 HTTP `0.0.0.0:18080`，并尝试 HTTPS `0.0.0.0:18443`（默认非特权端口）。证书优先级如下：
   1. **用户真实证书**（优先）：`data/certs/fullchain.crt` + `data/certs/cert.key`（插件目录下），两文件均存在且可加载时直接使用。
@@ -74,7 +72,7 @@ uv pip install \
 
 > **注意**：以非服务用户身份切换调用 `uv` 时，可能遭遇其他用户目录下 `uv.toml` 的权限错误；请确保以 AstrBot 服务用户身份、在其可写工作目录执行。
 
-`requirements.txt` 仅含 `cryptography>=42` 和 `onnxruntime>=1.20`。VAD 模型文件已包含在仓库中，无需手动下载。
+`requirements.txt` 含 `cryptography>=42`、`onnxruntime>=1.20` 和 `imageio-ffmpeg>=0.4.9`（自带跨平台 ffmpeg 静态二进制，无需系统安装 ffmpeg）。VAD 模型文件已包含在仓库中，无需手动下载。
 
 ### 云主机端口放行
 

@@ -31,6 +31,7 @@ from .server.session.text_splitter import SentenceSplitter
 from .server.tls_selfsigned import resolve_tls
 from .server.paths import resolve_cert_pair
 from .server.plugin_config import VoiceCallSettings, load_settings, migrate_legacy_switches
+from .server.ffmpeg_path import resolve_ffmpeg
 
 PLUGIN_DIR = Path(__file__).resolve().parent
 VOICECALL_UMO = "voicecall:FriendMessage:voicecall-test"
@@ -430,9 +431,13 @@ class VoiceCallPlugin(Star):
         self._last_voice_event: VoiceCallEvent | None = None
         self._voice_submit_lock = asyncio.Lock()
         self._reap_tasks: set[asyncio.Task] = set()
-        if not shutil.which('ffmpeg'):
-            logger.warning('VC_DEPS ffmpeg not found; TTS decoding will fail'
-                           ' — install ffmpeg and ensure it is in PATH')
+        _ffmpeg_exe, _ffmpeg_src = resolve_ffmpeg(PLUGIN_DIR)
+        self._ffmpeg_exe: str | None = _ffmpeg_exe
+        if _ffmpeg_exe:
+            logger.info('VC_DEPS ffmpeg resolved source=%s', _ffmpeg_src)
+        else:
+            logger.warning('VC_DEPS ffmpeg not found source=none; TTS decoding will fail'
+                           ' — install imageio-ffmpeg or ensure ffmpeg is in PATH')
 
     @filter.on_llm_request()
     async def trim_voicecall_history(self, event: AstrMessageEvent, req) -> None:
@@ -682,7 +687,7 @@ class VoiceCallPlugin(Star):
                     provider = self.context.get_provider_by_id(provider_id)
                     if provider is None:
                         raise RuntimeError("TTS provider unavailable")
-                    audio = await tts_to_pcm24(provider, text)
+                    audio = await tts_to_pcm24(provider, text, self._ffmpeg_exe)
                     return audio
                 except asyncio.CancelledError:
                     raise
@@ -904,13 +909,17 @@ class VoiceCallPlugin(Star):
         path = await provider.get_audio(text)
         if not path or not os.path.isfile(path):
             raise RuntimeError("TTS provider returned no readable audio file")
-        return await asyncio.to_thread(self._decode_audio, path)
+        return await asyncio.to_thread(self._decode_audio, path, self._ffmpeg_exe)
 
     @staticmethod
-    def _decode_audio(path: str) -> bytes:
+    def _decode_audio(path: str, ffmpeg_exe: str | None) -> bytes:
         import subprocess
-        proc = subprocess.run(
-            ["ffmpeg", "-v", "error", "-i", path, "-f", "s16le", "-acodec", "pcm_s16le", "-ac", "1", "-ar", "24000", "pipe:1"],
-            check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=90,
-        )
+        exe = ffmpeg_exe or 'ffmpeg'
+        try:
+            proc = subprocess.run(
+                [exe, "-v", "error", "-i", path, "-f", "s16le", "-acodec", "pcm_s16le", "-ac", "1", "-ar", "24000", "pipe:1"],
+                check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=90,
+            )
+        except FileNotFoundError:
+            raise RuntimeError('TTS unavailable: ffmpeg not found') from None
         return proc.stdout
