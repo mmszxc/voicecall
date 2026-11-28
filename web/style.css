@@ -92,6 +92,19 @@ h1 {
   75% { transform: translateX(6px); }
 }
 
+/* The live subtitle follows rendered audio; the transcript below stays unchanged. */
+#subtitle:not([hidden]) {
+  max-width: min(760px, 90vw);
+  min-height: 2.3em;
+  padding: 0.45em 0.9em;
+  border-radius: 0.5em;
+  text-align: center;
+  font-size: clamp(1.05rem, 2.5vw, 1.5rem);
+  color: #fff;
+  background: rgba(0, 0, 0, 0.72);
+  text-shadow: 0 1px 3px #000;
+}
+
 /* ── Status ──────────────────────────────────────────────────────────────── */
 #status-text {
   font-size: 1rem;

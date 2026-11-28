@@ -61,6 +61,7 @@ const btnMute    = document.getElementById('btn-mute');
 const btnSettings= document.getElementById('btn-settings');
 const settingsPanel = document.getElementById('settings-panel');
 const transcriptEl  = document.getElementById('transcript');
+const subtitleEl    = document.getElementById('subtitle');
 const wsUrlInput    = document.getElementById('ws-url');
 const gateSlider    = document.getElementById('gate-slider');
 const gateValue     = document.getElementById('gate-value');
@@ -82,6 +83,54 @@ let muted = false;
 // Audio stream tracking
 let _activeResponseId = null;
 let _audioActive = false;
+let _subtitles = [];
+let _subtitleStartAt = null;
+let _subtitlePlayedSeconds = 0;
+let _subtitleFrame = null;
+let _subtitleLastClockAt = null;
+
+function clearSubtitles() {
+  if (_subtitleFrame !== null) cancelAnimationFrame(_subtitleFrame);
+  _subtitleFrame = null;
+  _subtitles = [];
+  _subtitleStartAt = null;
+  _subtitlePlayedSeconds = 0;
+  _subtitleLastClockAt = null;
+  if (subtitleEl) {
+    subtitleEl.textContent = '';
+    subtitleEl.hidden = true;
+  }
+}
+
+function updateSubtitle() {
+  if (_activeResponseId === null || !subtitleEl || !playbackCtx || _subtitleStartAt === null) return;
+  // The worklet reports rendered frames, not queued/received PCM. Interpolate
+  // at most 50 ms between reports using the playback AudioContext clock.
+  const elapsed = Math.max(0, _subtitlePlayedSeconds + Math.max(0, Math.min(0.05,
+    playbackCtx.currentTime - (_subtitleLastClockAt ?? playbackCtx.currentTime))));
+  const current = _subtitles.find(s => elapsed >= s.start_s && elapsed < s.end_s);
+  subtitleEl.textContent = current?.text ?? '';
+  subtitleEl.hidden = !current;
+  _subtitleFrame = requestAnimationFrame(() => {
+    _subtitleFrame = null;
+    updateSubtitle();
+  });
+}
+
+function addSubtitle(msg) {
+  if (!_audioActive || msg.version !== 1 ||
+      msg.response_id !== _activeResponseId ||
+      typeof msg.text !== 'string' || !msg.text.trim() ||
+      !Number.isFinite(msg.start_s) || !Number.isFinite(msg.end_s) ||
+      msg.start_s < 0 || msg.end_s <= msg.start_s) return;
+  _subtitles.push({ text: msg.text, start_s: msg.start_s, end_s: msg.end_s });
+  _subtitles.sort((a, b) => a.start_s - b.start_s);
+  if (_subtitleStartAt !== null) {
+    if (_subtitleFrame !== null) cancelAnimationFrame(_subtitleFrame);
+    _subtitleFrame = null;
+    updateSubtitle();
+  }
+}
 
 // ── UI helpers ────────────────────────────────────────────────────────────────
 function setState(s) {
@@ -187,6 +236,7 @@ function connectWs() {
   });
 
   ws.addEventListener('close', () => {
+    clearSubtitles();
     // Ensure worklet is stopped cleanly before tearing down
     if (playbackNode) playbackNode.port.postMessage({ type: 'cancel' });
     cleanup();
@@ -214,9 +264,13 @@ function handleTextMessage(msg) {
       break;
     case 'audio_start':
       // Flush any in-progress response (worklet start handler flushes queue)
+      clearSubtitles();
       _activeResponseId = msg.response_id;
       _audioActive = true;
-      playbackNode?.port.postMessage({ type: 'start' });
+      playbackNode?.port.postMessage({ type: 'start', response_id: msg.response_id });
+      break;
+    case 'subtitle':
+      addSubtitle(msg);
       break;
     case 'audio_end':
       // Validate response_id: ignore stale end messages from old responses
@@ -229,6 +283,7 @@ function handleTextMessage(msg) {
       if (msg.response_id != null && msg.response_id !== _activeResponseId) break;
       _audioActive = false;
       _activeResponseId = null;
+      clearSubtitles();
       playbackNode?.port.postMessage({ type: 'cancel' });
       break;
     case 'error':
@@ -306,29 +361,51 @@ async function startAudio() {
     numberOfInputs: 0,
   });
 
-  playbackNode.port.onmessage = (e) => {
-    if (e.data.type === 'level') {
-      setOrbLevel(e.data.db);
-    } else if (e.data.type === 'drained') {
-      // Notify server that playback is complete (once per response)
-      if (_activeResponseId != null && ws && ws.readyState === WebSocket.OPEN) {
-        ws.send(JSON.stringify({ type: 'playback_done', response_id: _activeResponseId }));
-      }
-      _activeResponseId = null;
-      if (callState === STATES.SPEAKING) {
-        setState(STATES.LISTENING);
-      }
-    } else if (e.data.type === 'warn') {
-      console.warn(e.data.msg);
-    }
-  };
-
+  playbackNode.port.onmessage = handlePlaybackMessage;
   playbackNode.connect(playbackCtx.destination);
+}
+
+function handlePlaybackMessage(e) {
+  if (e.data.type === 'level') {
+    setOrbLevel(e.data.db);
+  } else if (e.data.type === 'playback_clock_start') {
+    if (_activeResponseId !== null && e.data.response_id === _activeResponseId &&
+        Number.isFinite(e.data.at)) {
+      _subtitleStartAt = e.data.at;
+      _subtitlePlayedSeconds = 0;
+      _subtitleLastClockAt = e.data.at;
+      if (_subtitleFrame === null) updateSubtitle();
+    }
+  } else if (e.data.type === 'playback_clock') {
+    if (_activeResponseId !== null && e.data.response_id === _activeResponseId &&
+        Number.isFinite(e.data.seconds)) {
+      _subtitlePlayedSeconds = e.data.seconds;
+      _subtitleLastClockAt = Number.isFinite(e.data.at)
+        ? e.data.at : playbackCtx?.currentTime ?? null;
+      if (_subtitleStartAt !== null) {
+        if (_subtitleFrame !== null) cancelAnimationFrame(_subtitleFrame);
+        _subtitleFrame = null;
+        updateSubtitle();
+      }
+    }
+  } else if (e.data.type === 'drained') {
+    // An old drained(A) can arrive after audio_start(B); never clear/ack B.
+    if (_activeResponseId === null || e.data.response_id !== _activeResponseId) return;
+    clearSubtitles();
+    if (ws && ws.readyState === WebSocket.OPEN) {
+      ws.send(JSON.stringify({ type: 'playback_done', response_id: _activeResponseId }));
+    }
+    _activeResponseId = null;
+    if (callState === STATES.SPEAKING) setState(STATES.LISTENING);
+  } else if (e.data.type === 'warn') {
+    console.warn(e.data.msg);
+  }
 }
 
 function cleanup() {
   _audioActive = false;
   _activeResponseId = null;
+  clearSubtitles();
   if (captureNode)  { captureNode.disconnect();  captureNode  = null; }
   if (playbackNode) { playbackNode.disconnect(); playbackNode = null; }
   if (micStream)    { micStream.getTracks().forEach(t => t.stop()); micStream = null; }

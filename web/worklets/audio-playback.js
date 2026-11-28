@@ -48,6 +48,9 @@ class AudioPlaybackProcessor extends AudioWorkletProcessor {
     // Stream control
     this._active     = false;
     this._endPending = false;
+    this._responseId = null;
+    this._clockStarted = false;
+    this._playedFrames = 0;
 
     this.port.onmessage = (e) => {
       const msg = e.data;
@@ -58,6 +61,7 @@ class AudioPlaybackProcessor extends AudioWorkletProcessor {
         this._flushAll();
         this._active = true;
         this._endPending = false;
+        this._responseId = msg.response_id ?? null;
       } else if (msg.type === 'cancel') {
         this._active = false;
         this._endPending = false;
@@ -89,6 +93,9 @@ class AudioPlaybackProcessor extends AudioWorkletProcessor {
     this._lastSrcSample  = 0;
     this._buffering  = true;
     this._endPending = false;
+    this._clockStarted = false;
+    this._playedFrames = 0;
+    this._responseId = null;
   }
 
   _enqueue(pcmBuffer) {
@@ -170,7 +177,7 @@ class AudioPlaybackProcessor extends AudioWorkletProcessor {
         // Empty audio: drain immediately during buffering
         if (this._endPending && this._filled === 0) {
           this._endPending = false;
-          this.port.postMessage({ type: 'drained' });
+          this.port.postMessage({ type: 'drained', response_id: this._responseId });
         }
         return true;
       }
@@ -189,14 +196,25 @@ class AudioPlaybackProcessor extends AudioWorkletProcessor {
       return true;
     }
 
+    const audibleFrames = Math.min(out.length, this._filled);
+    if (audibleFrames > 0 && !this._clockStarted) {
+      this._clockStarted = true;
+      this.port.postMessage({ type: 'playback_clock_start', response_id: this._responseId,
+        at: currentTime });
+    }
     for (let i = 0; i < out.length; i++) {
       out[i] = this._readSample();
+    }
+    if (audibleFrames > 0) {
+      this._playedFrames += audibleFrames;
+      this.port.postMessage({ type: 'playback_clock', response_id: this._responseId,
+        seconds: this._playedFrames / sampleRate, at: currentTime });
     }
 
     if (this._endPending && this._filled === 0) {
       this._endPending = false;
       this._buffering = true;
-      this.port.postMessage({ type: 'drained' });
+      this.port.postMessage({ type: 'drained', response_id: this._responseId });
     }
 
     return true;

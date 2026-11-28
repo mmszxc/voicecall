@@ -457,10 +457,20 @@ class VoiceSession:
 
                 full_reply.append(text)
 
+                # SUB1: schedule the sentence only after successful TTS. Offsets
+                # use PCM bytes actually sent, so failed/empty sentences leave
+                # no silent subtitle slot; old clients ignore this JSON type.
+                subtitle_start_s = total_bytes_sent / _BYTES_PER_S
                 for off in range(0, len(audio), _CHUNK_BYTES):
                     chunk = audio[off: off + _CHUNK_BYTES]
                     await self._send_bytes(chunk)
                     total_bytes_sent += len(chunk)
+                await self._send_json({
+                    'type': 'subtitle', 'version': 1,
+                    'response_id': response_id, 'text': text,
+                    'start_s': subtitle_start_s,
+                    'end_s': total_bytes_sent / _BYTES_PER_S,
+                })
 
             await producer_task
 
