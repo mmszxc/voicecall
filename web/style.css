@@ -153,11 +153,11 @@ button:active { transform: scale(0.96); }
 }
 #btn-mute.muted { background: var(--danger); color: #fff; }
 
-/* ── Transcript ──────────────────────────────────────────────────────────── */
+/* Error notices only; no transcript box is shown during a normal call. */
+#transcript[hidden] { display: none; }
 #transcript {
   width: 100%;
   max-width: 480px;
-  min-height: 100px;
   max-height: 200px;
   overflow-y: auto;
   background: var(--surface);
@@ -173,8 +173,7 @@ button:active { transform: scale(0.96); }
   line-height: 1.4;
   word-break: break-all;
 }
-.transcript-line.user      { color: #9ec8ff; }
-.transcript-line.assistant { color: #c8e8c8; }
+.transcript-line.error { color: #ffb5b5; }
 
 /* ── Settings panel ──────────────────────────────────────────────────────── */
 #settings-panel {

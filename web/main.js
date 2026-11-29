@@ -141,10 +141,11 @@ function setState(s) {
   btnCall.classList.toggle('active', s !== STATES.IDLE && s !== STATES.ERROR);
 }
 
-function appendTranscript(role, text) {
+function appendError(message) {
   const div = document.createElement('div');
-  div.className = 'transcript-line ' + role;
-  div.textContent = (role === 'user' ? '你: ' : 'AI: ') + text;
+  div.className = 'transcript-line error';
+  div.textContent = `[错误] ${message}`;
+  transcriptEl.hidden = false;
   transcriptEl.appendChild(div);
   while (transcriptEl.children.length > 20) transcriptEl.removeChild(transcriptEl.firstChild);
   transcriptEl.scrollTop = transcriptEl.scrollHeight;
@@ -260,7 +261,8 @@ function handleTextMessage(msg) {
       if (Object.values(STATES).includes(msg.state)) setState(msg.state);
       break;
     case 'transcript':
-      if (msg.final) appendTranscript(msg.role, msg.text);
+      // STT and reply transcripts remain available to the backend/LLM, but the
+      // call screen displays only the playback-synchronised AI subtitle.
       break;
     case 'audio_start':
       // Flush any in-progress response (worklet start handler flushes queue)
@@ -287,7 +289,7 @@ function handleTextMessage(msg) {
       playbackNode?.port.postMessage({ type: 'cancel' });
       break;
     case 'error':
-      appendTranscript('assistant', `[错误] ${msg.message}`);
+      appendError(msg.message);
       break;
   }
 }
